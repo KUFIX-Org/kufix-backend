@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.local
+.env.production
+*.log
+.DS_Store
+coverage/
+uploads/public/**
+!uploads/public/.gitkeep
+uploads/private/**
+!uploads/private/.gitkeep
+drizzle/*
+!drizzle/.gitkeep

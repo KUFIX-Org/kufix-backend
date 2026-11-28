@@ -5,9 +5,10 @@ import { providers, verificationDocuments } from '../db/schema.js';
 import { requireUser } from '../lib/auth.js';
 import {
   DOCUMENT_TYPES,
-  getDocumentFile,
+  getDocument,
   loadPendingDocuments,
   loadProviderDocuments,
+  readDocumentFile,
   validateDocumentFile,
   storeDocument,
 } from '../lib/verification.js';
@@ -69,8 +70,8 @@ router.get('/verification/documents/pending', requireUser('admin'), asyncHandler
 
 router.get('/documents/:id', requireUser(), asyncHandler(async (req, res) => {
   const id = requireValidId(req.params.id, 'Document not found');
-  const result = await getDocumentFile(id);
-  if (!result || !result.file) throw httpError(404, 'Document not found');
+  const result = await getDocument(id);
+  if (!result) throw httpError(404, 'Document not found');
 
   if (req.user.role !== 'admin') {
     const [provider] = await db
@@ -81,14 +82,17 @@ router.get('/documents/:id', requireUser(), asyncHandler(async (req, res) => {
     assert(provider && provider.id === result.doc.providerId, 'You cannot access this document', 403);
   }
 
+  const file = await readDocumentFile(result.doc);
+  if (!file) throw httpError(404, 'Document not found');
+
   res.set({
     'Content-Type': result.doc.mimeType || 'application/octet-stream',
-    'Content-Length': String(result.file.length),
+    'Content-Length': String(file.length),
     'Content-Disposition': `inline; filename="${result.doc.fileName.replace(/[^a-z0-9._-]/gi, '_')}"`,
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   });
-  res.send(result.file);
+  res.send(file);
 }));
 
 export { and, desc, eq, verificationDocuments };

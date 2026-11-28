@@ -3,9 +3,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { providers, verificationDocuments } from '../db/schema.js';
+import { verificationDocuments } from '../db/schema.js';
 import { DOCUMENT_TYPES } from '../config/lookups.js';
+import { downloadAuthenticatedAsset, uploadToCloudinary } from './cloudinary.js';
 
+const CLOUDINARY_FILE_PREFIX = 'cloudinary:';
 const PRIVATE_ROOT = process.env.PRIVATE_UPLOAD_ROOT || path.join(process.cwd(), 'uploads', 'private', 'verification');
 const MAX_DOCUMENT_SIZE = 5 * 1024 * 1024;
 
@@ -24,21 +26,41 @@ export function levelForDocument(type) {
 }
 
 export function validateDocumentFile(name, size, mimeType, buffer) {
-  if (size > MAX_DOCUMENT_SIZE) return 'File is too large (max 5 MB)';
+  if (
+    size <= 0 || size > MAX_DOCUMENT_SIZE || !buffer ||
+    buffer.length === 0 || buffer.length !== size
+  ) {
+    return 'File must be between 1 byte and 5 MB';
+  }
   const ext = String(name || '').split('.').pop()?.toLowerCase() || '';
+  const allowedExtensions = ALLOWED[mimeType];
   const extOk = Object.values(ALLOWED).some((extensions) => extensions.includes(ext));
-  const mimeOk = Object.keys(ALLOWED).includes(mimeType) || mimeType === '';
-  if (!extOk && !mimeOk) return 'Only JPEG, PNG, WebP, HEIC or PDF documents are accepted';
+  if (
+    !extOk ||
+    (mimeType && (!allowedExtensions || !allowedExtensions.includes(ext)))
+  ) {
+    return 'Only matching JPEG, PNG, WebP, HEIC or PDF documents are accepted';
+  }
 
-  if (buffer && buffer.length >= 4) {
-    const isPdf = buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46;
-    const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-    const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
-    const isRiff = buffer.toString('ascii', 0, 4) === 'RIFF';
-    const isHeic = buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp';
-    if (!isPdf && !isJpeg && !isPng && !isRiff && !isHeic) {
-      return 'File contents do not match an approved image or PDF document format';
-    }
+  const isPdf = buffer.length >= 4 && buffer.toString('ascii', 0, 4) === '%PDF';
+  const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng = buffer.length >= 8 &&
+    buffer.toString('hex', 0, 8) === '89504e470d0a1a0a';
+  const isWebp = buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP';
+  const heicBrand = buffer.length >= 12 ? buffer.toString('ascii', 8, 12) : '';
+  const isHeic = buffer.toString('ascii', 4, 8) === 'ftyp' &&
+    ['heic', 'heix', 'hevc', 'hevx'].includes(heicBrand);
+
+  const contentMatchesExtension =
+    (isPdf && ext === 'pdf') ||
+    (isJpeg && ['jpg', 'jpeg'].includes(ext)) ||
+    (isPng && ext === 'png') ||
+    (isWebp && ext === 'webp') ||
+    (isHeic && ext === 'heic');
+  if (!contentMatchesExtension) {
+    return 'File contents do not match the approved file extension';
   }
   return null;
 }
@@ -48,16 +70,26 @@ export async function storeDocument(providerId, documentType, originalName, buff
   const extension = String(originalName || '').includes('.')
     ? String(originalName).split('.').pop().toLowerCase().slice(0, 10)
     : 'bin';
-  const stored = `${crypto.randomUUID()}.${extension}`;
-  await fs.mkdir(PRIVATE_ROOT, { recursive: true });
-  await fs.writeFile(path.join(PRIVATE_ROOT, stored), buffer);
+  const resourceType = mimeType?.startsWith('image/') || ALLOWED['image/jpeg'].includes(extension) ||
+    ALLOWED['image/png'].includes(extension) || ALLOWED['image/webp'].includes(extension) ||
+    ALLOWED['image/heic'].includes(extension)
+    ? 'image'
+    : 'raw';
+  const publicId = `verification/${crypto.randomUUID()}${resourceType === 'raw' ? `.${extension}` : ''}`;
+  await uploadToCloudinary(buffer, {
+    public_id: publicId,
+    resource_type: resourceType,
+    type: 'authenticated',
+    overwrite: false,
+    headers: 'X-Robots-Tag: noindex',
+  });
   const [row] = await db
     .insert(verificationDocuments)
     .values({
       providerId,
       documentType,
       fileName: String(originalName || 'document').slice(0, 255),
-      filePath: stored,
+      filePath: `${CLOUDINARY_FILE_PREFIX}${publicId}`,
       mimeType: mimeType || 'application/octet-stream',
       fileSize: buffer.length,
     })
@@ -65,12 +97,29 @@ export async function storeDocument(providerId, documentType, originalName, buff
   return row;
 }
 
-export async function getDocumentFile(id) {
+export async function getDocument(id) {
   const [doc] = await db.select().from(verificationDocuments).where(eq(verificationDocuments.id, id)).limit(1);
-  if (!doc) return null;
-  const [provider] = await db.select().from(providers).where(eq(providers.id, doc.providerId)).limit(1);
-  const file = await fs.readFile(path.join(PRIVATE_ROOT, doc.filePath)).catch(() => null);
-  return { doc, provider, file };
+  return doc ? { doc } : null;
+}
+
+export async function readDocumentFile(doc) {
+  if (doc.filePath.startsWith(CLOUDINARY_FILE_PREFIX)) {
+    const publicId = doc.filePath.slice(CLOUDINARY_FILE_PREFIX.length);
+    const resourceType = doc.mimeType === 'application/pdf' || publicId.endsWith('.pdf') ? 'raw' : 'image';
+    const format = resourceType === 'raw'
+      ? String(doc.fileName || '').split('.').pop()?.toLowerCase()
+      : undefined;
+    const file = await downloadAuthenticatedAsset(publicId, resourceType, format);
+    if (file.length > MAX_DOCUMENT_SIZE) throw new Error('Stored verification document exceeds the allowed size');
+    return file;
+  }
+
+  try {
+    return await fs.readFile(path.join(PRIVATE_ROOT, doc.filePath));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 export async function latestLevelFor(providerId) {

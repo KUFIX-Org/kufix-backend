@@ -41,6 +41,10 @@ BACKEND_ORIGIN=http://localhost:4000
 PORT=4000
 COOKIE_SAMESITE=lax
 COOKIE_SECURE=false
+CLOUDINARY_CLOUD_NAME=your-cloud-name
+CLOUDINARY_API_KEY=your-api-key
+CLOUDINARY_API_SECRET=your-api-secret
+NODE_ENV=development
 ```
 
 Generate a strong secret:
@@ -97,7 +101,7 @@ Open Swagger docs at <http://localhost:4000/api/docs>.
 
 ## 7. Payment testing
 
-Without `PAYSTACK_SECRET_KEY`, wallet deposits and admin withdrawal approvals run in simulation mode. Set a Paystack test secret key in `.env` to use Paystack's hosted deposit flow. Configure the Paystack dashboard webhook URL as:
+Without `PAYSTACK_SECRET_KEY`, wallet deposits and withdrawal approvals can be simulated only outside production. Production deposits and payouts fail closed until Paystack is configured. Set a Paystack test secret key in `.env` to use Paystack's hosted deposit flow. Configure the Paystack dashboard webhook URL as:
 
 ```text
 http://<your-public-backend-host>/api/paystack/webhook
@@ -107,14 +111,9 @@ The webhook verifies the `x-paystack-signature` header against the raw request b
 
 ## 8. Uploads
 
-Runtime upload folders are intentionally empty in git:
+Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` using the credentials from your Cloudinary console. Keep these server-side credentials out of frontend code and source control.
 
-```text
-uploads/public/     served at /uploads
-uploads/private/verification/   private documents
-```
-
-Back them up separately in production; they are not stored in PostgreSQL.
+Public profile and work images are uploaded to Cloudinary and delivered through secure HTTPS URLs. Provider verification documents are uploaded as authenticated Cloudinary assets and downloaded through the authenticated `/api/documents/:id` endpoint. Existing media stored in the local `uploads/` folders remains available during migration.
 
 ## 9. Troubleshooting
 

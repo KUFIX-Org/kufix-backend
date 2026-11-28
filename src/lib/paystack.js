@@ -11,6 +11,10 @@ export function isPaystackConfigured() {
   return Boolean(paystackSecretKey());
 }
 
+export function isDevelopmentSimulationEnabled() {
+  return process.env.NODE_ENV === 'development';
+}
+
 export class PaystackError extends Error {
   constructor(message, status, body) {
     super(message);

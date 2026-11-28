@@ -4,13 +4,10 @@ import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { SESSION_COOKIE, SESSION_MAX_AGE } from '../config/lookups.js';
 
-const secret =
-  process.env.SESSION_SECRET ||
-  (process.env.NODE_ENV === 'production' ? null : process.env.DATABASE_URL) ||
-  'local-development-secret';
+const secret = String(process.env.SESSION_SECRET || '').trim();
 
 if (!secret || secret === 'replace-with-a-long-random-secret') {
-  throw new Error('SESSION_SECRET must be configured in production');
+  throw new Error('SESSION_SECRET must be configured');
 }
 
 export { SESSION_COOKIE };
@@ -92,13 +89,7 @@ export function clearSession(res) {
 export function requestToken(req) {
   const auth = req.get('authorization') || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-  return (
-    req.cookies?.[SESSION_COOKIE] ||
-    req.query?.t ||
-    req.body?.t ||
-    bearer ||
-    null
-  );
+  return req.cookies?.[SESSION_COOKIE] || bearer || null;
 }
 
 export async function getUserFromToken(token) {
@@ -128,18 +119,33 @@ export function requireUser(role) {
   };
 }
 
+export function allowedRequestOrigins() {
+  return [
+    ...String(process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(','),
+    ...String(process.env.BACKEND_ORIGIN || '').split(','),
+  ]
+    .map((origin) => {
+      try {
+        return new URL(origin.trim()).origin;
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
 export function isAllowedOrigin(req) {
   const origin = req.get('origin');
   if (!origin) return true;
-  const allowed = [process.env.FRONTEND_ORIGIN, process.env.BACKEND_ORIGIN].filter(Boolean);
-  if (allowed.includes(origin)) return true;
   try {
-    const host = new URL(req.protocol + '://' + (req.get('host') || '')).host;
-    if (new URL(origin).host === host) return true;
+    const parsedOrigin = new URL(origin);
+    if (!['http:', 'https:'].includes(parsedOrigin.protocol) || parsedOrigin.origin !== origin) {
+      return false;
+    }
+    return allowedRequestOrigins().includes(parsedOrigin.origin);
   } catch {
     return false;
   }
-  return false;
 }
 
 export function requireSameOrigin(req, res, next) {

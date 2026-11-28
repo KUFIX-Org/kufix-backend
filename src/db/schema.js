@@ -195,7 +195,7 @@ export const walletTransactions = pgTable('wallet_transactions', {
   status: varchar('status', { length: 30 }).notNull().default('completed'),
   bookingId: uuid('booking_id').references(() => bookings.id),
   note: varchar('note', { length: 255 }),
-  externalReference: varchar('external_reference', { length: 255 }),
+  externalReference: varchar('external_reference', { length: 255 }).unique(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 

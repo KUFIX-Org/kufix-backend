@@ -110,7 +110,7 @@ router.post('/logout', (req, res) => {
 });
 
 router.post('/session', asyncHandler(async (req, res) => {
-  const token = String(req.body?.t || req.query?.t || '');
+  const token = String(req.body?.t || '');
   if (!UUID.test(token.split('.')[0])) throw httpError(400, 'A valid session token is required');
   const user = await getUserFromToken(token);
   if (!user) throw httpError(401, 'Invalid session token');

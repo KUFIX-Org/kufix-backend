@@ -2,13 +2,12 @@ import { Router } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { providers, walletTransactions, wallets } from '../db/schema.js';
-import { getUser, requireUser, setSession } from '../lib/auth.js';
+import { getUser, requireUser } from '../lib/auth.js';
 import {
   activeEscrowsFor,
   approveWithdrawal,
   createWithdrawalRequest,
   creditDeposit,
-  depositToWallet,
   getOrCreateWallet,
   walletTransactionsFor,
 } from '../lib/wallet.js';
@@ -16,6 +15,7 @@ import {
   generateReference,
   initializeDeposit,
   initializeDeposit as initializePaystackDeposit,
+  isDevelopmentSimulationEnabled,
   isPaystackConfigured,
   PaystackError,
   paystackSecretKey,
@@ -60,13 +60,15 @@ router.post('/wallet/deposit', requireUser(), asyncHandler(async (req, res) => {
   assert(amount >= 500 && amount <= 10000000, 'Enter a deposit of at least ₦500');
 
   if (!isPaystackConfigured()) {
-    await depositToWallet(req.user.id, amount, 'Direct wallet deposit');
+    if (!isDevelopmentSimulationEnabled()) {
+      throw httpError(503, 'Deposits are unavailable until Paystack is configured');
+    }
+    await creditDeposit(req.user.id, amount, null, 'Development deposit simulation');
     return res.json({ ok: true, simulated: true, message: `Deposit of ₦${amount.toLocaleString('en-NG')} credited to your wallet.` });
   }
 
-  const token = createToken(req);
   const reference = generateReference('dep');
-  const callbackUrl = `${backendUrl('/api/wallet/paystack/callback')}?t=${encodeURIComponent(token)}`;
+  const callbackUrl = backendUrl('/api/wallet/paystack/callback');
   try {
     const { authorizationUrl } = await initializeDeposit({
       email: req.user.email,
@@ -82,13 +84,6 @@ router.post('/wallet/deposit', requireUser(), asyncHandler(async (req, res) => {
   }
 }));
 
-function createToken(req) {
-  const existing = val(req.body?.t) || val(req.query?.t);
-  if (existing) return existing;
-  const auth = String(req.get('authorization') || '');
-  return auth.startsWith('Bearer ') ? auth.slice(7) : '';
-}
-
 // Browser-compatible Paystack entry point. Uses configured origins only, never the request origin.
 router.get('/wallet/pay', asyncHandler(async (req, res) => {
   const user = await getUser(req);
@@ -98,19 +93,18 @@ router.get('/wallet/pay', asyncHandler(async (req, res) => {
   if (!amount || amount < 500 || amount > 10000000) {
     return res.redirect(frontendUrl('/dashboard?tab=wallet&error=Enter%20a%20deposit%20of%20at%20least%20%E2%82%A6500.'));
   }
-  const token = val(req.query.t);
-
   if (!isPaystackConfigured()) {
-    await creditDeposit(user.id, amount, null, 'Direct wallet deposit');
+    if (!isDevelopmentSimulationEnabled()) {
+      return res.redirect(frontendUrl('/dashboard?tab=wallet&error=Deposits%20are%20unavailable%20until%20Paystack%20is%20configured.'));
+    }
+    await creditDeposit(user.id, amount, null, 'Development deposit simulation');
     return res.redirect(
-      frontendUrl(
-        `/dashboard?tab=wallet&success=${encodeURIComponent(`Deposit of ₦${amount.toLocaleString('en-NG')} credited to your wallet.`)}&t=${encodeURIComponent(token)}`
-      )
+      frontendUrl(`/dashboard?tab=wallet&success=${encodeURIComponent(`Deposit of ₦${amount.toLocaleString('en-NG')} credited to your wallet.`)}`)
     );
   }
 
   const reference = generateReference('dep');
-  const callbackUrl = `${backendUrl('/api/wallet/paystack/callback')}?t=${encodeURIComponent(token)}`;
+  const callbackUrl = backendUrl('/api/wallet/paystack/callback');
   try {
     const { authorizationUrl } = await initializePaystackDeposit({
       email: user.email,
@@ -128,12 +122,10 @@ router.get('/wallet/pay', asyncHandler(async (req, res) => {
 
 router.get('/wallet/paystack/callback', asyncHandler(async (req, res) => {
   const reference = val(req.query.reference);
-  const token = val(req.query.t);
-  const user = await getUser(req);
   const dashboard = (query) =>
-    frontendUrl(`/dashboard?tab=wallet&t=${encodeURIComponent(token)}&${query}`);
+    frontendUrl(`/dashboard?tab=wallet&${query}`);
 
-  if (!user || !reference) {
+  if (!reference) {
     return res.redirect(dashboard('error=' + encodeURIComponent('Payment could not be verified.')));
   }
   if (!isPaystackConfigured()) {
@@ -142,14 +134,18 @@ router.get('/wallet/paystack/callback', asyncHandler(async (req, res) => {
 
   try {
     const tx = await verifyTransaction(reference);
+    const userId = String(tx?.metadata?.userId || '');
     if (
-      !tx || tx.status !== 'success' || tx.metadata?.kind !== 'deposit' || tx.metadata?.userId !== user.id
+      !tx || tx.reference !== reference || tx.status !== 'success' || tx.metadata?.kind !== 'deposit' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)
     ) {
       return res.redirect(dashboard('error=' + encodeURIComponent('Payment was not completed or could not be matched.')));
     }
     const amount = Number(tx.amount) / 100;
-    await creditDeposit(user.id, amount, reference, 'Paystack deposit');
-    setSession(req, res, user.id);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.redirect(dashboard('error=' + encodeURIComponent('Payment amount could not be verified.')));
+    }
+    await creditDeposit(userId, amount, reference, 'Paystack deposit');
     return res.redirect(
       dashboard('success=' + encodeURIComponent(`Deposit of ₦${amount.toLocaleString('en-NG')} received.`))
     );

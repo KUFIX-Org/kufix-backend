@@ -1,13 +1,15 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { bankAccounts, bookings, providers, users, walletTransactions, wallets } from '../db/schema.js';
 import {
   createTransferRecipient,
   generateReference,
   initiateTransfer,
+  isDevelopmentSimulationEnabled,
   isPaystackConfigured,
   listNigerianBanks,
   resolveAccountNumber,
+  verifyTransfer,
 } from './paystack.js';
 
 export function formatNaira(value) {
@@ -32,32 +34,10 @@ export async function walletTransactionsFor(userId, limit = 20) {
     .limit(limit);
 }
 
-export async function depositToWallet(userId, amount, note = 'Direct deposit') {
-  return creditDeposit(userId, amount, null, note);
-}
-
 export async function creditDeposit(userId, amount, externalReference, note) {
-  if (externalReference) {
-    const [existing] = await db
-      .select()
-      .from(walletTransactions)
-      .where(
-        and(
-          eq(walletTransactions.userId, userId),
-          eq(walletTransactions.externalReference, externalReference)
-        )
-      )
-      .limit(1);
-    if (existing) return false;
-  }
-
-  const wallet = await getOrCreateWallet(userId);
+  let credited = false;
   await db.transaction(async (tx) => {
-    await tx
-      .update(wallets)
-      .set({ balance: String(Number(wallet.balance) + amount), updatedAt: new Date() })
-      .where(eq(wallets.id, wallet.id));
-    await tx.insert(walletTransactions).values({
+    const insert = tx.insert(walletTransactions).values({
       userId,
       type: 'deposit',
       amount: String(amount),
@@ -65,8 +45,24 @@ export async function creditDeposit(userId, amount, externalReference, note) {
       note,
       externalReference: externalReference || undefined,
     });
+    const [created] = externalReference
+      ? await insert
+        .onConflictDoNothing({ target: walletTransactions.externalReference })
+        .returning({ id: walletTransactions.id })
+      : await insert.returning({ id: walletTransactions.id });
+    if (!created) return;
+
+    await tx
+      .insert(wallets)
+      .values({ userId, balance: '0' })
+      .onConflictDoNothing({ target: wallets.userId });
+    await tx
+      .update(wallets)
+      .set({ balance: sql`${wallets.balance} + ${amount}`, updatedAt: new Date() })
+      .where(eq(wallets.userId, userId));
+    credited = true;
   });
-  return true;
+  return credited;
 }
 
 export async function holdBookingEscrow(bookingId, customerId, amount) {
@@ -164,13 +160,36 @@ export async function pendingWithdrawalsFor() {
   const rows = await db
     .select()
     .from(walletTransactions)
-    .where(and(eq(walletTransactions.type, 'withdrawal'), eq(walletTransactions.status, 'pending')))
+    .where(and(eq(walletTransactions.type, 'withdrawal'), inArray(walletTransactions.status, ['pending', 'sending'])))
     .orderBy(desc(walletTransactions.createdAt));
   const allUsers = await db.select({ id: users.id, name: users.name, email: users.email }).from(users);
   return rows.map((transaction) => ({
     transaction,
     user: allUsers.find((u) => u.id === transaction.userId),
   }));
+}
+
+async function settleSendingWithdrawal(transactionId, reference, status) {
+  return db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(walletTransactions)
+      .set({ status })
+      .where(and(
+        eq(walletTransactions.id, transactionId),
+        eq(walletTransactions.type, 'withdrawal'),
+        eq(walletTransactions.status, 'sending'),
+        eq(walletTransactions.externalReference, reference)
+      ))
+      .returning({ userId: walletTransactions.userId, amount: walletTransactions.amount });
+    if (!updated) return false;
+    if (status === 'failed') {
+      await tx
+        .update(wallets)
+        .set({ balance: sql`${wallets.balance} + ${updated.amount}`, updatedAt: new Date() })
+        .where(eq(wallets.userId, updated.userId));
+    }
+    return true;
+  });
 }
 
 export async function createWithdrawalRequest(userId, amount, note, bank) {
@@ -193,11 +212,13 @@ export async function createWithdrawalRequest(userId, amount, note, bank) {
     }
   }
 
-  await db.transaction(async (tx) => {
-    await tx
+  const debited = await db.transaction(async (tx) => {
+    const [updatedWallet] = await tx
       .update(wallets)
-      .set({ balance: String(balance - amount), updatedAt: new Date() })
-      .where(eq(wallets.id, wallet.id));
+      .set({ balance: sql`${wallets.balance} - ${amount}`, updatedAt: new Date() })
+      .where(and(eq(wallets.id, wallet.id), gte(wallets.balance, String(amount))))
+      .returning({ id: wallets.id });
+    if (!updatedWallet) return false;
     await tx.insert(walletTransactions).values({ userId, type: 'withdrawal', amount: String(amount), status: 'pending', note });
     if (bank) {
       const [existing] = await tx.select().from(bankAccounts).where(eq(bankAccounts.userId, userId)).limit(1);
@@ -220,7 +241,9 @@ export async function createWithdrawalRequest(userId, amount, note, bank) {
         });
       }
     }
+    return true;
   });
+  if (!debited) return { ok: false, reason: 'Withdrawal exceeds your available wallet balance.' };
   return { ok: true };
 }
 
@@ -235,7 +258,19 @@ export async function approveWithdrawal(transactionId) {
   }
 
   if (!isPaystackConfigured()) {
-    await db.update(walletTransactions).set({ status: 'approved' }).where(eq(walletTransactions.id, transactionId));
+    if (!isDevelopmentSimulationEnabled()) {
+      return { ok: false, message: 'Paystack is not configured; withdrawals cannot be paid.' };
+    }
+    const [approved] = await db
+      .update(walletTransactions)
+      .set({ status: 'approved' })
+      .where(and(
+        eq(walletTransactions.id, transactionId),
+        eq(walletTransactions.type, 'withdrawal'),
+        eq(walletTransactions.status, 'pending')
+      ))
+      .returning({ id: walletTransactions.id });
+    if (!approved) return { ok: false, message: 'Withdrawal could not be approved.' };
     return { ok: true, message: 'Withdrawal approved. Funds released.' };
   }
 
@@ -253,9 +288,9 @@ export async function approveWithdrawal(transactionId) {
     return { ok: false, message: 'Bank account could not be verified with Paystack. Fix the account details and retry.' };
   }
 
-  try {
-    let recipientCode = bank.paystackRecipientCode;
-    if (!recipientCode) {
+  let recipientCode = bank.paystackRecipientCode;
+  if (!recipientCode) {
+    try {
       const [owner] = await db.select({ name: users.name }).from(users).where(eq(users.id, tx.userId)).limit(1);
       recipientCode = await createTransferRecipient({
         name: owner?.name || 'KUFIX user',
@@ -263,68 +298,135 @@ export async function approveWithdrawal(transactionId) {
         bankCode: bank.bankCode,
         description: 'KUFIX withdrawal',
       });
-      await db
-        .update(bankAccounts)
-        .set({ paystackRecipientCode: recipientCode })
-        .where(eq(bankAccounts.id, bank.id));
+    } catch {
+      return { ok: false, message: 'Paystack could not prepare the payout recipient. Please retry.' };
     }
+  }
 
-    const reference = generateReference('withdraw');
-    const transfer = await initiateTransfer({
+  if (!bank.paystackRecipientCode) {
+    await db
+      .update(bankAccounts)
+      .set({ paystackRecipientCode: recipientCode })
+      .where(eq(bankAccounts.id, bank.id));
+  }
+
+  const reference = generateReference('withdraw');
+  const [reserved] = await db
+    .update(walletTransactions)
+    .set({
+      status: 'sending',
+      externalReference: reference,
+      note: `${tx.note || ''} · Sending to ${bank.bankName} ${bank.accountNumber}`,
+    })
+    .where(and(
+      eq(walletTransactions.id, transactionId),
+      eq(walletTransactions.type, 'withdrawal'),
+      eq(walletTransactions.status, 'pending')
+    ))
+    .returning({ id: walletTransactions.id });
+  if (!reserved) return { ok: false, message: 'Withdrawal is already being processed.' };
+
+  let transfer;
+  try {
+    transfer = await initiateTransfer({
       recipientCode,
       amountKobo: Math.round(Number(tx.amount) * 100),
       reference,
       reason: 'KUFIX wallet withdrawal',
     });
-
-    await db
-      .update(walletTransactions)
-      .set({
-        status: ['otp', 'pending'].includes(String(transfer?.status).toLowerCase()) ? 'sending' : 'approved',
-        externalReference: reference,
-        note: `${tx.note || ''} · Sending to ${bank.bankName} ${bank.accountNumber}`,
-      })
-      .where(eq(walletTransactions.id, transactionId));
-
-    if (String(transfer?.status).toLowerCase() === 'failed' || String(transfer?.status).toLowerCase() === 'reversed') {
-      throw new Error('Paystack could not initiate the payout. Funds were restored to the user.');
-    }
-
-    return { ok: true, message: 'Withdrawal initiated — funds are on the way.' };
-  } catch (error) {
-    await db.update(walletTransactions).set({ status: 'failed' }).where(eq(walletTransactions.id, transactionId));
-    const [wallet] = await db.select().from(wallets).where(eq(wallets.userId, tx.userId)).limit(1);
-    if (wallet) {
-      await db
-        .update(wallets)
-        .set({ balance: String(Number(wallet.balance) + Number(tx.amount)), updatedAt: new Date() })
-        .where(eq(wallets.id, wallet.id));
-    }
+  } catch {
     return {
       ok: false,
-      message: error instanceof Error ? error.message : 'Paystack could not process the payout. Funds were restored.',
+      message: 'Payout status could not be confirmed. The withdrawal is held for reconciliation; do not retry it.',
     };
   }
+
+  const transferStatus = String(transfer?.status || '').toLowerCase();
+  if (['failed', 'reversed'].includes(transferStatus)) {
+    const settled = await settleSendingWithdrawal(transactionId, reference, 'failed');
+    return {
+      ok: false,
+      message: settled
+        ? 'Paystack rejected the payout. Funds were restored to the user.'
+        : 'Withdrawal status has already changed; check the current status before taking action.',
+    };
+  }
+
+  if (['success', 'otp', 'pending'].includes(transferStatus)) {
+    if (transferStatus === 'success') {
+      await settleSendingWithdrawal(transactionId, reference, 'approved');
+    }
+    return { ok: true, message: 'Withdrawal initiated — funds are on the way.' };
+  }
+
+  return {
+    ok: false,
+    message: 'Paystack returned an unrecognized payout status. The withdrawal is held for reconciliation.',
+  };
 }
 
-export async function rejectWithdrawal(transactionId) {
+export async function reconcileWithdrawal(transactionId) {
   const [tx] = await db
     .select()
     .from(walletTransactions)
-    .where(eq(walletTransactions.id, transactionId))
+    .where(and(
+      eq(walletTransactions.id, transactionId),
+      eq(walletTransactions.type, 'withdrawal'),
+      eq(walletTransactions.status, 'sending')
+    ))
     .limit(1);
-  if (!tx || tx.type !== 'withdrawal' || tx.status !== 'pending') return false;
+  if (!tx?.externalReference) {
+    return { ok: false, message: 'No payout is awaiting reconciliation.' };
+  }
+
+  let transfer;
+  try {
+    transfer = await verifyTransfer(tx.externalReference);
+  } catch {
+    return { ok: false, message: 'Paystack could not confirm the payout status. Please retry reconciliation.' };
+  }
+  if (transfer?.reference !== tx.externalReference) {
+    return { ok: false, message: 'Paystack returned a different payout reference; manual review is required.' };
+  }
+
+  const status = String(transfer?.status || '').toLowerCase();
+  if (status === 'success') {
+    const settled = await settleSendingWithdrawal(transactionId, tx.externalReference, 'approved');
+    return {
+      ok: settled,
+      message: settled ? 'Payout confirmed.' : 'Withdrawal status has already changed.',
+    };
+  }
+  if (['failed', 'reversed'].includes(status)) {
+    const settled = await settleSendingWithdrawal(transactionId, tx.externalReference, 'failed');
+    return {
+      ok: settled,
+      message: settled ? 'Payout failed; funds were restored.' : 'Withdrawal status has already changed.',
+    };
+  }
+  return { ok: false, message: 'Payout is still processing at Paystack.' };
+}
+
+export async function rejectWithdrawal(transactionId) {
+  let didReject = false;
   await db.transaction(async (inner) => {
-    await inner.update(walletTransactions).set({ status: 'rejected' }).where(eq(walletTransactions.id, transactionId));
-    const [wallet] = await inner.select().from(wallets).where(eq(wallets.userId, tx.userId)).limit(1);
-    if (wallet) {
-      await inner
-        .update(wallets)
-        .set({ balance: String(Number(wallet.balance) + Number(tx.amount)), updatedAt: new Date() })
-        .where(eq(wallets.id, wallet.id));
-    }
+    const [rejectedTx] = await inner
+      .update(walletTransactions)
+      .set({ status: 'rejected' })
+      .where(and(
+        eq(walletTransactions.id, transactionId),
+        eq(walletTransactions.type, 'withdrawal'),
+        eq(walletTransactions.status, 'pending')
+      ))
+      .returning({ userId: walletTransactions.userId, amount: walletTransactions.amount });
+    if (!rejectedTx) return;
+    didReject = true;
+    await inner
+      .update(wallets)
+      .set({ balance: sql`${wallets.balance} + ${rejectedTx.amount}`, updatedAt: new Date() })
+      .where(eq(wallets.userId, rejectedTx.userId));
   });
-  return true;
+  return didReject;
 }
 
 export async function activeEscrowsFor(role, userId, providerId) {

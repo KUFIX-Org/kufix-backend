@@ -6,6 +6,8 @@ import express from 'express';
 import swaggerUi from 'swagger-ui-express';
 import { sql } from 'drizzle-orm';
 import { db } from './db/index.js';
+import { allowedRequestOrigins, requireSameOrigin } from './lib/auth.js';
+import { assertCloudinaryConfigured } from './lib/cloudinary.js';
 import { errorHandler } from './middleware/error.js';
 import { openApiSpec } from '../openapi/index.js';
 
@@ -26,11 +28,9 @@ import webhookRoutes from './routes/webhook.js';
 
 const app = express();
 
-const allowedOrigins = String(process.env.FRONTEND_ORIGIN || 'http://localhost:5173')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
-if (process.env.BACKEND_ORIGIN) allowedOrigins.push(process.env.BACKEND_ORIGIN);
+if (process.env.NODE_ENV === 'production') assertCloudinaryConfigured();
+
+const allowedOrigins = allowedRequestOrigins();
 
 app.use(
   cors({
@@ -44,6 +44,11 @@ app.use(cookieParser());
 
 // Raw body is required for Paystack signature verification.
 app.use('/api/paystack/webhook', express.raw({ type: 'application/json' }), webhookRoutes);
+
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  return requireSameOrigin(req, res, next);
+});
 
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));

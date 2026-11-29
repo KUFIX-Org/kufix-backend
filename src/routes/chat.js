@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { bookings, chatMessages, chatThreads, providers, users } from '../db/schema.js';
+import { bookings, chatMessages, chatThreads, jobPosts, providers, users } from '../db/schema.js';
 import { requireUser } from '../lib/auth.js';
 import {
   canAccessThread,
@@ -151,6 +151,37 @@ router.post('/chat/bookings/:bookingId', requireUser('provider'), asyncHandler(a
     provider.id,
     `Chat with ${customer?.name || 'Customer'}`
   );
+  await openThreadResponse(res, thread, req.user.id);
+}));
+
+router.post('/chat/job-posts/:jobId', requireUser('provider'), asyncHandler(async (req, res) => {
+  const jobId = requireValidId(req.params.jobId, 'Job request not found');
+  const provider = await getProviderForUser(req.user.id);
+  if (!provider) throw httpError(403, 'Complete your provider profile first');
+  const [job] = await db.select().from(jobPosts).where(eq(jobPosts.id, jobId)).limit(1);
+  if (!job) throw httpError(404, 'Job request not found');
+  assert(job.customerId !== req.user.id, 'You cannot start a chat with yourself');
+
+  const [customer] = await db.select().from(users).where(eq(users.id, job.customerId)).limit(1);
+  const thread = await findOrCreateProviderThread(
+    job.customerId,
+    provider.id,
+    `Chat with ${customer?.name || 'Customer'}`
+  );
+  const opening = val(req.body?.message) || `Hi! I saw your "${job.title}" request and would like to discuss how I can help.`;
+  await db.insert(chatMessages).values({
+    threadId: thread.id,
+    senderId: req.user.id,
+    body: opening.slice(0, 2000),
+    metadata: {
+      type: 'job',
+      refId: job.id,
+      title: job.title,
+      summary: `${job.category} · ${job.urgency}`,
+      area: job.location,
+    },
+  });
+  await db.update(chatThreads).set({ updatedAt: new Date(), status: 'Open' }).where(eq(chatThreads.id, thread.id));
   await openThreadResponse(res, thread, req.user.id);
 }));
 

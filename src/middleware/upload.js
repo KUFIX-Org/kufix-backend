@@ -9,3 +9,4 @@ const upload = multer({
 export const singleImage = upload.single('image');
 export const singleAvatar = upload.single('avatarFile');
 export const singleDocument = upload.single('document');
+export const singleAttachment = upload.single('attachment');

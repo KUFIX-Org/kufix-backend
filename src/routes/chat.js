@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
@@ -11,10 +14,59 @@ import {
   getThreadWithMessages,
   threadName,
 } from '../lib/community.js';
+import { validateDocumentFile } from '../lib/verification.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
+import { singleAttachment } from '../middleware/upload.js';
 import { assert, requireValidId, val } from '../lib/http.js';
 
 const router = Router();
+const CHAT_UPLOAD_ROOT = process.env.CHAT_UPLOAD_ROOT || path.join(process.cwd(), 'uploads', 'private', 'chat');
+const ALLOWED_METADATA_TYPES = new Set(['location', 'booking', 'quote', 'job', 'review_request']);
+
+function parseChatMetadata(raw) {
+  if (!raw) return null;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw httpError(400, 'Invalid shared detail payload');
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw httpError(400, 'Invalid shared detail payload');
+  }
+  const type = val(parsed.type);
+  assert(ALLOWED_METADATA_TYPES.has(type), 'Unsupported shared detail type');
+  return {
+    type,
+    refId: val(parsed.refId) || null,
+    title: val(parsed.title)?.slice(0, 160) || '',
+    summary: val(parsed.summary)?.slice(0, 500) || '',
+    area: val(parsed.area)?.slice(0, 200) || '',
+    amount: parsed.amount != null ? String(parsed.amount).slice(0, 40) : null,
+    workPostId: val(parsed.workPostId) || null,
+  };
+}
+
+function formatMessageView(message, sender, currentUserId) {
+  return {
+    id: message.id,
+    body: message.body,
+    senderId: message.senderId,
+    sender:
+      message.senderId === currentUserId
+        ? 'You'
+        : sender?.role === 'admin'
+        ? 'KUFIX Customer Care'
+        : sender?.name || 'Participant',
+    attachmentUrl: message.attachmentPath ? `/api/chat/${message.threadId}/attachments/${message.id}` : null,
+    attachmentName: message.attachmentName || null,
+    attachmentType: message.attachmentType || null,
+    metadata: message.metadata || null,
+    createdAt: message.createdAt,
+  };
+}
 
 async function messageViews(messages, currentUserId) {
   const senderIds = [...new Set(messages.map((message) => message.senderId))];
@@ -23,76 +75,9 @@ async function messageViews(messages, currentUserId) {
     : [];
   return messages.map((message) => {
     const sender = senders.find((item) => item.id === message.senderId);
-    return {
-      id: message.id,
-      body: message.body,
-      senderId: message.senderId,
-      sender:
-        message.senderId === currentUserId
-          ? 'You'
-          : sender?.role === 'admin'
-          ? 'KUFIX Customer Care'
-          : sender?.name || 'Participant',
-      createdAt: message.createdAt,
-    };
+    return formatMessageView(message, sender, currentUserId);
   });
 }
-
-router.get('/chat/:threadId', requireUser(), asyncHandler(async (req, res) => {
-  const threadId = requireValidId(req.params.threadId, 'Thread not found');
-  const result = await getThreadWithMessages(req.user, threadId);
-  if (!result) throw httpError(403, 'You cannot access this conversation');
-  res.json({
-    messages: await messageViews(result.messages, req.user.id),
-    me: req.user.id,
-    status: result.thread.status,
-  });
-}));
-
-router.post('/chat/:threadId', requireUser(), asyncHandler(async (req, res) => {
-  const threadId = requireValidId(req.params.threadId, 'Thread not found');
-  const [thread] = await db.select().from(chatThreads).where(eq(chatThreads.id, threadId)).limit(1);
-  if (!thread || !(await canAccessThread(req.user, thread))) throw httpError(403, 'You cannot access this conversation');
-  const body = val(req.body?.body);
-  assert(body, 'Message cannot be empty');
-  assert(body.length <= 2000, 'Message is too long (max 2000 characters)');
-
-  const [created] = await db
-    .insert(chatMessages)
-    .values({ threadId, senderId: req.user.id, body })
-    .returning();
-  await db.update(chatThreads).set({ updatedAt: new Date(), status: 'Open' }).where(eq(chatThreads.id, threadId));
-  res.status(201).json({
-    ok: true,
-    message: {
-      id: created.id,
-      body: created.body,
-      senderId: req.user.id,
-      sender: req.user.name,
-      createdAt: created.createdAt,
-    },
-    me: req.user.id,
-  });
-}));
-
-router.patch('/chat/:threadId/status', requireUser(), asyncHandler(async (req, res) => {
-  const threadId = requireValidId(req.params.threadId, 'Thread not found');
-  const status = val(req.body?.status);
-  assert(['Open', 'Resolved'].includes(status), 'Invalid thread status');
-  const [thread] = await db.select().from(chatThreads).where(eq(chatThreads.id, threadId)).limit(1);
-  if (!thread) throw httpError(404, 'Thread not found');
-
-  const allowed =
-    thread.createdBy === req.user.id || thread.customerId === req.user.id || req.user.role === 'admin';
-  assert(allowed && !(thread.kind === 'support' && req.user.role !== 'admin'), 'This action is not available', 403);
-
-  const [updated] = await db
-    .update(chatThreads)
-    .set({ status })
-    .where(eq(chatThreads.id, threadId))
-    .returning();
-  res.json({ ok: true, thread: updated });
-}));
 
 async function openThreadResponse(res, thread, userId) {
   const [allProviders, allUsers] = await Promise.all([
@@ -115,13 +100,21 @@ async function insertOpening(userId, threadId, message) {
     .values({ threadId, senderId: userId, body: opening.slice(0, 2000) });
 }
 
-router.post('/chat/providers/:providerId', requireUser('customer'), asyncHandler(async (req, res) => {
-  const providerId = requireValidId(req.params.providerId, 'Provider not found');
+async function startProviderChat(req, res, rawProviderId) {
+  const providerId = requireValidId(rawProviderId, 'Provider not found');
   const [provider] = await db.select().from(providers).where(eq(providers.id, providerId)).limit(1);
   assert(provider?.userId, 'Chat is available for real provider accounts');
   const thread = await findOrCreateProviderThread(req.user.id, providerId, `Chat with ${provider.name}`);
   await insertOpening(req.user.id, thread.id, req.body?.message);
   await openThreadResponse(res, thread, req.user.id);
+}
+
+router.post('/chat/providers', requireUser('customer'), asyncHandler(async (req, res) => {
+  await startProviderChat(req, res, req.body?.providerId);
+}));
+
+router.post('/chat/providers/:providerId', requireUser('customer'), asyncHandler(async (req, res) => {
+  await startProviderChat(req, res, req.params.providerId);
 }));
 
 router.post('/chat/customers/:customerId', requireUser('provider'), asyncHandler(async (req, res) => {
@@ -166,6 +159,111 @@ router.post('/chat/support', requireUser(), asyncHandler(async (req, res) => {
   const thread = await findOrCreateSupportThread(req.user.id, subject);
   await insertOpening(req.user.id, thread.id, req.body?.message);
   await openThreadResponse(res, thread, req.user.id);
+}));
+
+router.get('/chat/:threadId', requireUser(), asyncHandler(async (req, res) => {
+  const threadId = requireValidId(req.params.threadId, 'Thread not found');
+  const result = await getThreadWithMessages(req.user, threadId);
+  if (!result) throw httpError(403, 'You cannot access this conversation');
+  res.json({
+    messages: await messageViews(result.messages, req.user.id),
+    me: req.user.id,
+    status: result.thread.status,
+  });
+}));
+
+router.post('/chat/:threadId', requireUser(), singleAttachment, asyncHandler(async (req, res) => {
+  const threadId = requireValidId(req.params.threadId, 'Thread not found');
+  const [thread] = await db.select().from(chatThreads).where(eq(chatThreads.id, threadId)).limit(1);
+  if (!thread || !(await canAccessThread(req.user, thread))) throw httpError(403, 'You cannot access this conversation');
+
+  const body = val(req.body?.body) || '';
+  const metadata = parseChatMetadata(req.body?.metadata);
+  assert(body.length <= 2000, 'Message is too long (max 2000 characters)');
+
+  let attachmentName = null;
+  let attachmentPath = null;
+  let attachmentType = null;
+
+  if (req.file) {
+    const validationError = validateDocumentFile(
+      req.file.originalname,
+      req.file.size,
+      req.file.mimetype,
+      req.file.buffer
+    );
+    assert(!validationError, validationError || 'Invalid attachment');
+    const ext = String(req.file.originalname || '').includes('.')
+      ? String(req.file.originalname).split('.').pop().toLowerCase().slice(0, 10)
+      : 'bin';
+    const stored = `${crypto.randomUUID()}.${ext}`;
+    await fs.mkdir(CHAT_UPLOAD_ROOT, { recursive: true });
+    await fs.writeFile(path.join(CHAT_UPLOAD_ROOT, stored), req.file.buffer);
+    attachmentName = String(req.file.originalname || 'attachment').slice(0, 255);
+    attachmentPath = stored;
+    attachmentType = req.file.mimetype || 'application/octet-stream';
+  }
+
+  assert(body || attachmentPath || metadata, 'Message cannot be empty');
+
+  const [created] = await db
+    .insert(chatMessages)
+    .values({
+      threadId,
+      senderId: req.user.id,
+      body,
+      attachmentName,
+      attachmentPath,
+      attachmentType,
+      metadata,
+    })
+    .returning();
+  await db.update(chatThreads).set({ updatedAt: new Date(), status: 'Open' }).where(eq(chatThreads.id, threadId));
+  res.status(201).json({
+    ok: true,
+    message: formatMessageView(created, req.user, req.user.id),
+    me: req.user.id,
+  });
+}));
+
+router.get('/chat/:threadId/attachments/:messageId', requireUser(), asyncHandler(async (req, res) => {
+  const threadId = requireValidId(req.params.threadId, 'Thread not found');
+  const messageId = requireValidId(req.params.messageId, 'Attachment not found');
+  const [thread] = await db.select().from(chatThreads).where(eq(chatThreads.id, threadId)).limit(1);
+  if (!thread || !(await canAccessThread(req.user, thread))) throw httpError(403, 'You cannot access this attachment');
+
+  const [message] = await db
+    .select()
+    .from(chatMessages)
+    .where(and(eq(chatMessages.id, messageId), eq(chatMessages.threadId, threadId)))
+    .limit(1);
+  if (!message?.attachmentPath) throw httpError(404, 'Attachment not found');
+
+  const file = await fs.readFile(path.join(CHAT_UPLOAD_ROOT, message.attachmentPath)).catch(() => null);
+  if (!file) throw httpError(404, 'Attachment file is missing');
+
+  res.setHeader('Content-Type', message.attachmentType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(message.attachmentName || 'attachment')}"`);
+  res.send(file);
+}));
+
+router.patch('/chat/:threadId/status', requireUser(), asyncHandler(async (req, res) => {
+  const threadId = requireValidId(req.params.threadId, 'Thread not found');
+  const status = val(req.body?.status);
+  assert(['Open', 'Resolved'].includes(status), 'Invalid thread status');
+  const [thread] = await db.select().from(chatThreads).where(eq(chatThreads.id, threadId)).limit(1);
+  if (!thread) throw httpError(404, 'Thread not found');
+
+  const allowed =
+    thread.createdBy === req.user.id || thread.customerId === req.user.id || req.user.role === 'admin';
+  assert(allowed && !(thread.kind === 'support' && req.user.role !== 'admin'), 'This action is not available', 403);
+
+  const [updated] = await db
+    .update(chatThreads)
+    .set({ status })
+    .where(eq(chatThreads.id, threadId))
+    .returning();
+  res.json({ ok: true, thread: updated });
 }));
 
 export default router;

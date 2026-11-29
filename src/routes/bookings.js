@@ -1,14 +1,14 @@
 import { Router } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { bookings, chatMessages, providers, reviews } from '../db/schema.js';
+import { bookings, chatMessages, chatThreads, providers, reviews, workPosts } from '../db/schema.js';
 import { requireUser } from '../lib/auth.js';
 import {
   holdBookingEscrow,
   refundEscrow,
   releaseEscrow,
 } from '../lib/wallet.js';
-import { findOrCreateProviderThread } from '../lib/community.js';
+import { findOrCreateProviderThread, getProviderForUser } from '../lib/community.js';
 import { getProvider } from '../lib/marketplace.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
 import { assert, requireValidId, val } from '../lib/http.js';
@@ -211,6 +211,65 @@ router.post('/bookings/:id/reviews', requireUser('customer'), asyncHandler(async
     .returning();
 
   res.json({ ok: true, review: created || null });
+}));
+
+router.post('/bookings/:id/request-review', requireUser('provider'), asyncHandler(async (req, res) => {
+  const bookingId = requireValidId(req.params.id, 'Booking not found');
+  const provider = await getProviderForUser(req.user.id);
+  if (!provider) throw httpError(403, 'Complete your provider profile first');
+
+  const [booking] = await db
+    .select()
+    .from(bookings)
+    .where(and(eq(bookings.id, bookingId), eq(bookings.providerId, provider.id)))
+    .limit(1);
+  if (!booking) throw httpError(404, 'Booking not found');
+  assert(booking.status === 'Completed', 'Complete the job before requesting a review');
+
+  const [existingReview] = await db
+    .select({ id: reviews.id })
+    .from(reviews)
+    .where(eq(reviews.bookingId, bookingId))
+    .limit(1);
+  assert(!existingReview, 'The client has already submitted a review for this booking');
+
+  const [linkedWork] = await db
+    .select({ id: workPosts.id, title: workPosts.title })
+    .from(workPosts)
+    .where(and(eq(workPosts.bookingId, bookingId), eq(workPosts.providerId, provider.id)))
+    .limit(1);
+
+  await db
+    .update(bookings)
+    .set({ reviewRequestedAt: new Date() })
+    .where(eq(bookings.id, bookingId));
+
+  const thread = await findOrCreateProviderThread(
+    booking.customerId,
+    provider.id,
+    `Chat with ${provider.name}`
+  );
+
+  await db.insert(chatMessages).values({
+    threadId: thread.id,
+    senderId: req.user.id,
+    body: `Hi! I have completed "${booking.service}" and would appreciate your honest review.`,
+    metadata: {
+      type: 'review_request',
+      refId: booking.id,
+      title: booking.service,
+      summary: linkedWork ? `Finished job posted: ${linkedWork.title}` : `Completed on ${booking.date}`,
+      area: booking.location,
+      workPostId: linkedWork?.id || null,
+    },
+  });
+  await db.update(chatThreads).set({ updatedAt: new Date(), status: 'Open' }).where(eq(chatThreads.id, thread.id));
+
+  res.json({
+    ok: true,
+    threadId: thread.id,
+    message: 'Review request sent to the client in Messages.',
+  });
 }));
 
 export default router;

@@ -144,6 +144,18 @@ router.post('/work-posts', requireUser('provider'), singleImage, asyncHandler(as
     'Please complete the job-done details'
   );
 
+  let bookingId = null;
+  const rawBookingId = val(req.body?.bookingId);
+  if (rawBookingId) {
+    bookingId = requireValidId(rawBookingId, 'Booking not found');
+    const [booking] = await db
+      .select()
+      .from(bookings)
+      .where(and(eq(bookings.id, bookingId), eq(bookings.providerId, provider.id)))
+      .limit(1);
+    assert(booking && booking.status === 'Completed', 'Only completed bookings can be linked to a finished job post');
+  }
+
   let imageUrl = null;
   if (req.file) {
     const uploaded = await savePublicUpload(req.file, 'work');
@@ -155,6 +167,7 @@ router.post('/work-posts', requireUser('provider'), singleImage, asyncHandler(as
     .insert(workPosts)
     .values({
       providerId: provider.id,
+      bookingId,
       title,
       category: provider.category,
       description,

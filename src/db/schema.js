@@ -7,6 +7,7 @@ import {
   integer,
   numeric,
   boolean,
+  jsonb,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -75,6 +76,7 @@ export const bookings = pgTable('bookings', {
   providerConfirmed: boolean('provider_confirmed').notNull().default(false),
   customerConfirmed: boolean('customer_confirmed').notNull().default(false),
   escrowHeldAt: timestamp('escrow_held_at'),
+  reviewRequestedAt: timestamp('review_requested_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
@@ -149,6 +151,7 @@ export const jobOffers = pgTable('job_offers', {
 export const workPosts = pgTable('work_posts', {
   id: uuid('id').primaryKey().defaultRandom(),
   providerId: uuid('provider_id').notNull().references(() => providers.id),
+  bookingId: uuid('booking_id').references(() => bookings.id),
   title: varchar('title', { length: 160 }).notNull(),
   category: varchar('category', { length: 100 }).notNull(),
   description: text('description').notNull(),
@@ -175,7 +178,11 @@ export const chatMessages = pgTable('chat_messages', {
   id: uuid('id').primaryKey().defaultRandom(),
   threadId: uuid('thread_id').notNull().references(() => chatThreads.id),
   senderId: uuid('sender_id').notNull().references(() => users.id),
-  body: text('body').notNull(),
+  body: text('body').notNull().default(''),
+  attachmentName: varchar('attachment_name', { length: 255 }),
+  attachmentPath: text('attachment_path'),
+  attachmentType: varchar('attachment_type', { length: 80 }),
+  metadata: jsonb('metadata'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 

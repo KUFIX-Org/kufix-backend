@@ -3,6 +3,7 @@ import { eq, sql } from 'drizzle-orm';
 import { db, pool } from '../src/db/index.js';
 import { banks, providers, serviceCategories, users } from '../src/db/schema.js';
 import { hashPassword } from '../src/lib/auth.js';
+import { logError, logInfo } from '../src/lib/logger.js';
 import { categoriesSeed } from './data/categories.js';
 import { banksSeed } from './data/banks.js';
 import { adminSeed } from './data/admin.js';
@@ -54,7 +55,7 @@ async function ensureProviderForUser(user, values) {
 }
 
 async function seed() {
-  console.log('🌱 Starting KUFIX database seed...');
+  logInfo('seed_started');
 
   for (const category of categoriesSeed) {
     await db
@@ -71,7 +72,7 @@ async function seed() {
         },
       });
   }
-  console.log(`✅ Seeded ${categoriesSeed.length} service categories.`);
+  logInfo('seed_categories_completed', { count: categoriesSeed.length });
 
   for (const bank of banksSeed) {
     await db
@@ -82,12 +83,16 @@ async function seed() {
         set: { name: bank.name, country: 'nigeria', isActive: true },
       });
   }
-  console.log(`✅ Seeded ${banksSeed.length} banks.`);
+  logInfo('seed_banks_completed', { count: banksSeed.length });
 
-  await upsertUser({ ...adminSeed, email: adminSeed.email.toLowerCase(), passwordHash: hashPassword(adminSeed.password) });
-  console.log(`✅ Seeded admin account: ${adminSeed.email}`);
+  await upsertUser({
+    ...adminSeed,
+    email: adminSeed.email.toLowerCase(),
+    passwordHash: await hashPassword(adminSeed.password),
+  });
+  logInfo('seed_admin_completed');
 
-  const demoHash = hashPassword(demoSeed.password);
+  const demoHash = await hashPassword(demoSeed.password);
   for (const demo of demoSeed.users) {
     const user = await upsertUser({
       name: demo.name,
@@ -101,9 +106,9 @@ async function seed() {
       await ensureProviderForUser(user, demo);
     }
   }
-  console.log(`✅ Seeded ${demoSeed.users.length} demo accounts (password: ${demoSeed.password}).`);
+  logInfo('seed_demo_accounts_completed', { count: demoSeed.users.length });
 
-  const providerHash = hashPassword('KufixPro2026!');
+  const providerHash = await hashPassword('KufixPro2026!');
   for (const item of providersSeed) {
     const user = await upsertUser({
       name: item.name,
@@ -136,14 +141,14 @@ async function seed() {
       await db.insert(providers).values(payload);
     }
   }
-  console.log(`✅ Seeded ${providersSeed.length} professional profiles.`);
+  logInfo('seed_provider_profiles_completed', { count: providersSeed.length });
 
-  console.log('🎉 KUFIX database seed completed.');
+  logInfo('seed_completed');
 }
 
 seed()
   .catch((error) => {
-    console.error('❌ Seeding failed:', error);
+    logError('seed_failed', error);
     process.exitCode = 1;
   })
   .finally(async () => {

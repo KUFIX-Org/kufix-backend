@@ -1,6 +1,7 @@
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, ne, or } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { providers, serviceCategories } from '../db/schema.js';
+import { paginate } from './http.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -26,29 +27,54 @@ export async function categorySlug(name) {
   return (await findCategoryByName(name))?.slug || '';
 }
 
-export async function getProviders(filters = {}) {
-  const rows = await db
-    .select()
-    .from(providers)
-    .where(eq(providers.available, true))
-    .orderBy(desc(providers.createdAt));
+export async function getProviders(filters = {}, pagination) {
+  const conditions = [];
+  const availability = String(filters.availability || '').toLowerCase();
+  if (!availability || availability === 'all') {
+    // "all" is intentionally honored; the default catalogue only shows available profiles.
+    if (!availability) conditions.push(eq(providers.available, true));
+  } else {
+    conditions.push(eq(providers.available, ['yes', 'available', 'true', '1'].includes(availability)));
+  }
+  if (filters.category) {
+    conditions.push(
+      or(
+        eq(providers.category, filters.category),
+        ilike(providers.servicesOffered, `%${filters.category}%`)
+      )
+    );
+  }
+  if (filters.location) {
+    conditions.push(
+      or(
+        ilike(providers.location, `%${filters.location}%`),
+        ilike(providers.area, `%${filters.location}%`)
+      )
+    );
+  }
+  if (['yes', 'true', 'checked', '1'].includes(String(filters.verified || '').toLowerCase())) {
+    conditions.push(ne(providers.verification, 'Not verified'));
+  }
 
-  return rows.filter((p) => {
-    if (filters.category && !offersCategory(p, filters.category)) return false;
-    if (filters.location) {
-      const haystack = `${p.location} ${p.area}`.toLowerCase();
-      if (!haystack.includes(String(filters.location).toLowerCase())) return false;
-    }
-    if (filters.availability && filters.availability !== 'all') {
-      const flag = String(filters.availability).toLowerCase();
-      const wantsAvailable = ['yes', 'available', 'true', '1'].includes(flag);
-      if (p.available !== wantsAvailable) return false;
-    }
-    if (filters.verified && ['yes', 'true', 'checked', '1'].includes(String(filters.verified).toLowerCase())) {
-      if (p.verification === 'Not verified') return false;
-    }
-    return true;
-  });
+  const query = db
+    .select({
+      id: providers.id,
+      name: providers.name,
+      category: providers.category,
+      location: providers.location,
+      area: providers.area,
+      bio: providers.bio,
+      experience: providers.experience,
+      avatar: providers.avatar,
+      verification: providers.verification,
+      available: providers.available,
+      servicesOffered: providers.servicesOffered,
+    })
+    .from(providers)
+    .where(conditions.length ? and(...conditions) : undefined)
+    .orderBy(desc(providers.createdAt), desc(providers.id));
+
+  return paginate(query, pagination);
 }
 
 export function offersCategory(provider, category) {

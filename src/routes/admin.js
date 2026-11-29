@@ -4,17 +4,23 @@ import { db } from '../db/index.js';
 import { providers, quoteRequests, reviews, serviceCategories, supportRequests, users, verificationDocuments } from '../db/schema.js';
 import { requireUser } from '../lib/auth.js';
 import { VERIFICATION_LEVELS } from '../config/lookups.js';
-import { approveWithdrawal, pendingWithdrawalsFor, rejectWithdrawal } from '../lib/wallet.js';
+import {
+  approveWithdrawal,
+  pendingWithdrawalsFor,
+  reconcileWithdrawal,
+  rejectWithdrawal,
+} from '../lib/wallet.js';
 import { latestLevelFor } from '../lib/verification.js';
 import { SUPPORT_STATUSES } from '../config/lookups.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, parsePagination, requireValidId, val } from '../lib/http.js';
 
 const router = Router();
 router.use(requireUser('admin'));
 
 router.get('/withdrawals', asyncHandler(async (req, res) => {
-  res.json({ withdrawals: await pendingWithdrawalsFor() });
+  const result = await pendingWithdrawalsFor(parsePagination(req.query, { defaultLimit: 50 }));
+  res.json({ withdrawals: result.items, pagination: result.pagination });
 }));
 
 router.patch('/support/:id', asyncHandler(async (req, res) => {
@@ -44,6 +50,13 @@ router.post('/withdrawals/:id/reject', asyncHandler(async (req, res) => {
   const ok = await rejectWithdrawal(id);
   assert(ok, 'Withdrawal could not be rejected');
   res.json({ ok: true, message: 'Withdrawal rejected; funds restored.' });
+}));
+
+router.post('/withdrawals/:id/reconcile', asyncHandler(async (req, res) => {
+  const id = requireValidId(req.params.id, 'Withdrawal not found');
+  const result = await reconcileWithdrawal(id);
+  assert(result.ok, result.message || 'Unable to reconcile withdrawal');
+  res.json({ ok: true, message: result.message });
 }));
 
 router.post('/verification/documents/:id/approve', asyncHandler(async (req, res) => {

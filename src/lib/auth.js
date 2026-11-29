@@ -1,49 +1,68 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { SESSION_COOKIE, SESSION_MAX_AGE } from '../config/lookups.js';
 
-const secret =
-  process.env.SESSION_SECRET ||
-  (process.env.NODE_ENV === 'production' ? null : process.env.DATABASE_URL) ||
-  'local-development-secret';
+const secret = String(process.env.SESSION_SECRET || '').trim();
 
 if (!secret || secret === 'replace-with-a-long-random-secret') {
-  throw new Error('SESSION_SECRET must be configured in production');
+  throw new Error('SESSION_SECRET must be configured');
 }
 
 export { SESSION_COOKIE };
+
+const scryptAsync = promisify(scrypt);
 
 function sign(value) {
   return createHmac('sha256', secret).update(value).digest('hex');
 }
 
-export function hashPassword(password) {
+export async function hashPassword(password) {
+  if (typeof password !== 'string' || password.length > 512) {
+    throw new RangeError('Password length is outside the supported range');
+  }
   const salt = randomBytes(16).toString('hex');
-  return `${salt}:${scryptSync(password, salt, 64).toString('hex')}`;
+  const hash = await scryptAsync(password, salt, 64);
+  return `${salt}:${hash.toString('hex')}`;
 }
 
-export function checkPassword(password, stored) {
+export async function checkPassword(password, stored) {
   try {
+    if (typeof password !== 'string' || password.length > 512) return false;
     const [salt, hash] = String(stored || '').split(':');
-    if (!salt || !hash) return false;
-    return timingSafeEqual(Buffer.from(hash, 'hex'), scryptSync(password, salt, 64));
+    if (!/^[0-9a-f]{32}$/i.test(salt) || !/^[0-9a-f]{128}$/i.test(hash)) return false;
+    const expected = Buffer.from(hash, 'hex');
+    const actual = await scryptAsync(password, salt, 64);
+    return timingSafeEqual(expected, actual);
   } catch {
     return false;
   }
 }
 
-export function createSessionToken(id) {
-  return `${id}.${sign(id)}`;
+export function createSessionToken(id, now = Date.now()) {
+  const expiresAt = Math.floor(now / 1000) + SESSION_MAX_AGE;
+  const payload = `${id}.${expiresAt}`;
+  return `${payload}.${sign(payload)}`;
 }
 
-export function parseSessionToken(token) {
-  if (!token) return null;
-  const [id, signature] = String(token).split('.');
-  if (!id || !signature || !/^[0-9a-f-]{36}$/i.test(id)) return null;
+export function parseSessionToken(token, now = Date.now()) {
+  if (typeof token !== 'string' || token.length > 200) return null;
+  const [id, expiresAtValue, signature, extra] = token.split('.');
+  if (
+    extra !== undefined ||
+    !/^[0-9a-f-]{36}$/i.test(id || '') ||
+    !/^\d{10,13}$/.test(expiresAtValue || '') ||
+    !/^[0-9a-f]{64}$/i.test(signature || '')
+  ) {
+    return null;
+  }
+  const expiresAt = Number(expiresAtValue);
+  const nowSeconds = Math.floor(now / 1000);
+  if (expiresAt <= nowSeconds || expiresAt > nowSeconds + SESSION_MAX_AGE) return null;
   try {
-    const expected = Buffer.from(sign(id), 'hex');
+    const expected = Buffer.from(sign(`${id}.${expiresAtValue}`), 'hex');
     const received = Buffer.from(signature, 'hex');
     if (expected.length !== received.length || !timingSafeEqual(received, expected)) return null;
     return id;
@@ -92,13 +111,7 @@ export function clearSession(res) {
 export function requestToken(req) {
   const auth = req.get('authorization') || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-  return (
-    req.cookies?.[SESSION_COOKIE] ||
-    req.query?.t ||
-    req.body?.t ||
-    bearer ||
-    null
-  );
+  return req.cookies?.[SESSION_COOKIE] || bearer || null;
 }
 
 export async function getUserFromToken(token) {
@@ -109,7 +122,16 @@ export async function getUserFromToken(token) {
 }
 
 export async function getUser(req) {
-  return getUserFromToken(requestToken(req));
+  // An explicit, valid Bearer token wins over the cookie. This matters when
+  // the browser holds a stale cookie it refuses to replace: the client can
+  // still authenticate with the signed token it received at login.
+  const auth = req.get('authorization') || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  if (bearer) {
+    const user = await getUserFromToken(bearer);
+    if (user) return user;
+  }
+  return getUserFromToken(req.cookies?.[SESSION_COOKIE]);
 }
 
 export function requireUser(role) {
@@ -128,21 +150,38 @@ export function requireUser(role) {
   };
 }
 
+export function allowedRequestOrigins() {
+  return [
+    ...String(process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(','),
+    ...String(process.env.BACKEND_ORIGIN || '').split(','),
+  ]
+    .map((origin) => {
+      try {
+        return new URL(origin.trim()).origin;
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
 export function isAllowedOrigin(req) {
   const origin = req.get('origin');
   if (!origin) return true;
-  const allowed = [process.env.FRONTEND_ORIGIN, process.env.BACKEND_ORIGIN].filter(Boolean);
-  if (allowed.includes(origin)) return true;
   try {
-    const host = new URL(req.protocol + '://' + (req.get('host') || '')).host;
-    if (new URL(origin).host === host) return true;
+    const parsedOrigin = new URL(origin);
+    if (!['http:', 'https:'].includes(parsedOrigin.protocol) || parsedOrigin.origin !== origin) {
+      return false;
+    }
+    return allowedRequestOrigins().includes(parsedOrigin.origin);
   } catch {
     return false;
   }
-  return false;
 }
 
 export function requireSameOrigin(req, res, next) {
-  if (!isAllowedOrigin(req)) return res.status(403).json({ error: 'Invalid origin' });
+  if (!isAllowedOrigin(req) || (!req.get('origin') && req.cookies?.[SESSION_COOKIE])) {
+    return res.status(403).json({ error: 'Invalid origin' });
+  }
   return next();
 }

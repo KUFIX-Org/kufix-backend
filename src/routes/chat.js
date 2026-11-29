@@ -12,12 +12,11 @@ import {
   findOrCreateSupportThread,
   getProviderForUser,
   getThreadWithMessages,
-  threadName,
 } from '../lib/community.js';
 import { validateDocumentFile } from '../lib/verification.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
 import { singleAttachment } from '../middleware/upload.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, parsePagination, requireValidId, val } from '../lib/http.js';
 
 const router = Router();
 const CHAT_UPLOAD_ROOT = process.env.CHAT_UPLOAD_ROOT || path.join(process.cwd(), 'uploads', 'private', 'chat');
@@ -80,14 +79,26 @@ async function messageViews(messages, currentUserId) {
 }
 
 async function openThreadResponse(res, thread, userId) {
-  const [allProviders, allUsers] = await Promise.all([
-    db.select().from(providers),
-    db.select({ id: users.id, name: users.name, role: users.role }).from(users),
-  ]);
+  let name = 'KUFIX Customer Care';
+  if (thread.kind !== 'support' && thread.createdBy === thread.customerId) {
+    const [provider] = await db
+      .select({ name: providers.name })
+      .from(providers)
+      .where(eq(providers.id, thread.providerId))
+      .limit(1);
+    name = provider?.name || 'Professional';
+  } else if (thread.kind !== 'support') {
+    const [customer] = await db
+      .select({ name: users.name })
+      .from(users)
+      .where(eq(users.id, thread.customerId))
+      .limit(1);
+    name = customer?.name || 'Customer';
+  }
   res.json({
     ok: true,
     threadId: thread.id,
-    name: threadName(thread, allProviders, allUsers),
+    name,
     createdBy: userId,
   });
 }
@@ -194,12 +205,17 @@ router.post('/chat/support', requireUser(), asyncHandler(async (req, res) => {
 
 router.get('/chat/:threadId', requireUser(), asyncHandler(async (req, res) => {
   const threadId = requireValidId(req.params.threadId, 'Thread not found');
-  const result = await getThreadWithMessages(req.user, threadId);
+  const result = await getThreadWithMessages(
+    req.user,
+    threadId,
+    parsePagination(req.query, { defaultLimit: 50 })
+  );
   if (!result) throw httpError(403, 'You cannot access this conversation');
   res.json({
     messages: await messageViews(result.messages, req.user.id),
     me: req.user.id,
     status: result.thread.status,
+    pagination: result.pagination,
   });
 }));
 

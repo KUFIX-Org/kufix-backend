@@ -8,7 +8,10 @@ import {
   numeric,
   boolean,
   jsonb,
+  index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -20,7 +23,9 @@ export const users = pgTable('users', {
   location: varchar('location', { length: 180 }).notNull().default('Abuja'),
   isSuspended: boolean('is_suspended').notNull().default(false),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  uniqueIndex('users_email_lower_unique').on(sql`lower(${table.email})`),
+]);
 
 export const serviceCategories = pgTable('service_categories', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -78,7 +83,10 @@ export const bookings = pgTable('bookings', {
   escrowHeldAt: timestamp('escrow_held_at'),
   reviewRequestedAt: timestamp('review_requested_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('bookings_customer_created_idx').on(table.customerId, table.createdAt),
+  index('bookings_provider_created_idx').on(table.providerId, table.createdAt),
+]);
 
 export const quoteRequests = pgTable('quote_requests', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -88,7 +96,10 @@ export const quoteRequests = pgTable('quote_requests', {
   location: varchar('location', { length: 255 }).notNull(),
   status: varchar('status', { length: 30 }).notNull().default('Open'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('quote_requests_customer_created_idx').on(table.customerId, table.createdAt),
+  index('quote_requests_category_status_created_idx').on(table.category, table.status, table.createdAt),
+]);
 
 export const quotes = pgTable('quotes', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -99,7 +110,10 @@ export const quotes = pgTable('quotes', {
   duration: varchar('duration', { length: 100 }),
   status: varchar('status', { length: 30 }).notNull().default('Submitted'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  uniqueIndex('quotes_request_provider_unique').on(table.requestId, table.providerId),
+  index('quotes_provider_created_idx').on(table.providerId, table.createdAt),
+]);
 
 export const reviews = pgTable('reviews', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -110,7 +124,10 @@ export const reviews = pgTable('reviews', {
   comment: text('comment').notNull(),
   hidden: boolean('hidden').notNull().default(false),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('reviews_provider_hidden_created_idx').on(table.providerId, table.hidden, table.createdAt),
+  index('reviews_visible_created_idx').on(table.hidden, table.createdAt),
+]);
 
 export const supportRequests = pgTable('support_requests', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -136,7 +153,10 @@ export const jobPosts = pgTable('job_posts', {
   urgency: varchar('urgency', { length: 30 }).notNull().default('Flexible'),
   status: varchar('status', { length: 30 }).notNull().default('Open'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('job_posts_status_created_idx').on(table.status, table.createdAt),
+  index('job_posts_customer_created_idx').on(table.customerId, table.createdAt),
+]);
 
 export const jobOffers = pgTable('job_offers', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -146,7 +166,10 @@ export const jobOffers = pgTable('job_offers', {
   message: text('message').notNull(),
   status: varchar('status', { length: 30 }).notNull().default('Submitted'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  uniqueIndex('job_offers_job_provider_unique').on(table.jobId, table.providerId),
+  index('job_offers_job_created_idx').on(table.jobId, table.createdAt),
+]);
 
 export const workPosts = pgTable('work_posts', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -160,7 +183,10 @@ export const workPosts = pgTable('work_posts', {
   imageUrl: text('image_url'),
   visible: boolean('visible').notNull().default(true),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('work_posts_visible_created_idx').on(table.visible, table.createdAt),
+  index('work_posts_provider_created_idx').on(table.providerId, table.createdAt),
+]);
 
 export const chatThreads = pgTable('chat_threads', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -172,7 +198,10 @@ export const chatThreads = pgTable('chat_threads', {
   status: varchar('status', { length: 30 }).notNull().default('Open'),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('chat_threads_customer_updated_idx').on(table.customerId, table.updatedAt),
+  index('chat_threads_provider_updated_idx').on(table.providerId, table.updatedAt),
+]);
 
 export const chatMessages = pgTable('chat_messages', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -184,7 +213,9 @@ export const chatMessages = pgTable('chat_messages', {
   attachmentType: varchar('attachment_type', { length: 80 }),
   metadata: jsonb('metadata'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('chat_messages_thread_created_idx').on(table.threadId, table.createdAt),
+]);
 
 export const wallets = pgTable('wallets', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -202,9 +233,12 @@ export const walletTransactions = pgTable('wallet_transactions', {
   status: varchar('status', { length: 30 }).notNull().default('completed'),
   bookingId: uuid('booking_id').references(() => bookings.id),
   note: varchar('note', { length: 255 }),
-  externalReference: varchar('external_reference', { length: 255 }),
+  externalReference: varchar('external_reference', { length: 255 }).unique(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('wallet_transactions_user_created_idx').on(table.userId, table.createdAt),
+  index('wallet_transactions_type_status_created_idx').on(table.type, table.status, table.createdAt),
+]);
 
 export const bankAccounts = pgTable('bank_accounts', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -230,7 +264,10 @@ export const verificationDocuments = pgTable('verification_documents', {
   reviewedById: uuid('reviewed_by_id').references(() => users.id),
   reviewedAt: timestamp('reviewed_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('verification_documents_provider_created_idx').on(table.providerId, table.createdAt),
+  index('verification_documents_status_created_idx').on(table.status, table.createdAt),
+]);
 
 export const postLikes = pgTable('post_likes', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -238,7 +275,9 @@ export const postLikes = pgTable('post_likes', {
   postId: uuid('post_id').notNull(),
   userId: uuid('user_id').notNull().references(() => users.id),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  uniqueIndex('post_likes_post_user_unique').on(table.postType, table.postId, table.userId),
+]);
 
 export const postComments = pgTable('post_comments', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -247,4 +286,6 @@ export const postComments = pgTable('post_comments', {
   userId: uuid('user_id').notNull().references(() => users.id),
   body: text('body').notNull(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (table) => [
+  index('post_comments_post_created_idx').on(table.postType, table.postId, table.createdAt),
+]);

@@ -13,7 +13,12 @@ router.post('/quote-requests', requireUser('customer'), asyncHandler(async (req,
   const category = val(req.body?.category);
   const description = val(req.body?.description);
   const location = val(req.body?.location);
-  assert(category && description && location, 'Please complete all required fields');
+  assert(
+    category && category.length <= 100 &&
+      description && description.length <= 4000 &&
+      location && location.length <= 255,
+    'Please complete all required fields with valid lengths'
+  );
   const [created] = await db
     .insert(quoteRequests)
     .values({ customerId: req.user.id, category, description, location })
@@ -49,37 +54,29 @@ router.post('/quote-requests/:id/quotes', requireUser('provider'), asyncHandler(
 
   const price = Number(req.body?.price);
   const details = val(req.body?.details);
+  const duration = val(req.body?.duration);
   const [request] = await db.select().from(quoteRequests).where(eq(quoteRequests.id, requestId)).limit(1);
   assert(
-    request && request.status === 'Open' && request.category === provider.category && price >= 1 && details,
+    request && request.status === 'Open' && request.category === provider.category &&
+      Number.isFinite(price) && price >= 1 && price <= 100000000 &&
+      details && details.length <= 4000 && duration.length <= 100,
     'This request is not open for your service category'
   );
 
-  const [existing] = await db
-    .select()
-    .from(quotes)
-    .where(and(eq(quotes.providerId, provider.id), eq(quotes.requestId, requestId)))
-    .limit(1);
-
-  let quote;
-  if (existing) {
-    [quote] = await db
-      .update(quotes)
-      .set({ price: String(price), details, duration: val(req.body?.duration) || null })
-      .where(eq(quotes.id, existing.id))
-      .returning();
-  } else {
-    [quote] = await db
-      .insert(quotes)
-      .values({
-        requestId,
-        providerId: provider.id,
-        price: String(price),
-        details,
-        duration: val(req.body?.duration) || null,
-      })
-      .returning();
-  }
+  const [quote] = await db
+    .insert(quotes)
+    .values({
+      requestId,
+      providerId: provider.id,
+      price: String(price),
+      details,
+      duration: duration || null,
+    })
+    .onConflictDoUpdate({
+      target: [quotes.requestId, quotes.providerId],
+      set: { price: String(price), details, duration: duration || null },
+    })
+    .returning();
   res.json({ ok: true, quote });
 }));
 

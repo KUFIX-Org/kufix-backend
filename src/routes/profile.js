@@ -8,10 +8,11 @@ import { savePublicUpload } from '../lib/upload.js';
 import { singleAvatar } from '../middleware/upload.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
 import { assert, val } from '../lib/http.js';
+import { authRateLimiter, uploadRateLimiter } from '../middleware/rate-limit.js';
 
 const router = Router();
 
-router.patch('/profile', requireUser(), singleAvatar, asyncHandler(async (req, res) => {
+router.patch('/profile', uploadRateLimiter, requireUser(), singleAvatar, asyncHandler(async (req, res) => {
   const name = val(req.body?.name);
   const email = val(req.body?.email).toLowerCase();
   const phone = val(req.body?.phone);
@@ -96,12 +97,13 @@ router.patch('/profile', requireUser(), singleAvatar, asyncHandler(async (req, r
   res.json({ ok: true, user: updatedUser, provider: updatedProvider });
 }));
 
-router.post('/profile/password', requireUser(), asyncHandler(async (req, res) => {
+router.post('/profile/password', authRateLimiter, requireUser(), asyncHandler(async (req, res) => {
   const current = val(req.body?.currentPassword);
   const password = val(req.body?.newPassword);
   const confirm = val(req.body?.confirmPassword);
 
-  assert(checkPassword(current, req.user.passwordHash), 'Your current password is incorrect', 403);
+  assert(current.length <= 512, 'Your current password is incorrect', 403);
+  assert(await checkPassword(current, req.user.passwordHash), 'Your current password is incorrect', 403);
   assert(
     password.length >= 8 && password.length <= 512 && password === confirm,
     'New passwords must match and contain at least 8 characters'
@@ -109,7 +111,7 @@ router.post('/profile/password', requireUser(), asyncHandler(async (req, res) =>
 
   await db
     .update(users)
-    .set({ passwordHash: hashPassword(password) })
+    .set({ passwordHash: await hashPassword(password) })
     .where(eq(users.id, req.user.id));
   res.json({ ok: true, message: 'Your password has been changed.' });
 }));

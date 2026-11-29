@@ -46,13 +46,15 @@ const endpoints = [
   ['post', '/api/chat/support', 'Start a customer care chat', 'Chat', true],
   ['get', '/api/wallet', 'Get the current wallet', 'Wallet', true],
   ['get', '/api/wallet/transactions', 'List wallet transactions', 'Wallet', true],
+  ['get', '/api/wallet/escrows', 'List active escrows visible to the current user', 'Wallet', true],
   ['post', '/api/wallet/deposit', 'Deposit funds into the wallet', 'Wallet', true],
   ['get', '/api/wallet/paystack/callback', 'Paystack deposit browser callback', 'Wallet', false],
   ['post', '/api/paystack/webhook', 'Paystack webhook (raw HMAC-verified body)', 'Wallet', false],
   ['post', '/api/wallet/withdrawals', 'Request a wallet withdrawal', 'Wallet', true],
-  ['get', '/api/admin/withdrawals', 'List pending withdrawals', 'Admin', true],
+  ['get', '/api/admin/withdrawals', 'List pending and processing withdrawals', 'Admin', true],
   ['post', '/api/admin/withdrawals/{id}/approve', 'Approve or send a withdrawal', 'Admin', true],
   ['post', '/api/admin/withdrawals/{id}/reject', 'Reject a withdrawal and restore funds', 'Admin', true],
+  ['post', '/api/admin/withdrawals/{id}/reconcile', 'Check the status of an in-progress Paystack payout', 'Admin', true],
   ['patch', '/api/profile', 'Update profile details', 'Profile', true],
   ['post', '/api/profile/password', 'Change password', 'Profile', true],
   ['post', '/api/verification/documents', 'Upload a verification document', 'Verification', true],
@@ -71,9 +73,65 @@ const endpoints = [
   ['patch', '/api/admin/categories/{id}/toggle', 'Activate or deactivate a category', 'Admin', true],
 ];
 
+const paginationPaths = new Set([
+  '/api/providers',
+  '/api/reviews',
+  '/api/providers/{id}/reviews',
+  '/api/dashboard',
+  '/api/community',
+  '/api/public/community',
+  '/api/chat/{threadId}',
+  '/api/wallet/transactions',
+  '/api/wallet/escrows',
+  '/api/admin/withdrawals',
+  '/api/verification/documents',
+  '/api/verification/documents/pending',
+]);
+
+const largePagePaths = new Set([
+  '/api/dashboard',
+  '/api/chat/{threadId}',
+  '/api/wallet/transactions',
+  '/api/wallet/escrows',
+  '/api/admin/withdrawals',
+  '/api/verification/documents/pending',
+]);
+
 const paths = {};
 for (const [method, route, summary, tag, auth] of endpoints) {
   const pathParams = [...route.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]);
+  const queryParams = [];
+  if (method === 'get' && paginationPaths.has(route)) {
+    const defaultLimit = largePagePaths.has(route) ? 50 : 20;
+    queryParams.push(
+      {
+        name: 'page',
+        in: 'query',
+        description: '1-based page number',
+        schema: { type: 'integer', minimum: 1, default: 1 },
+      },
+      {
+        name: 'limit',
+        in: 'query',
+        description: 'Items per page (maximum 100)',
+        schema: { type: 'integer', minimum: 1, maximum: 100, default: defaultLimit },
+      }
+    );
+  }
+  if (route === '/api/providers') {
+    queryParams.push(
+      { name: 'category', in: 'query', schema: { type: 'string' } },
+      { name: 'location', in: 'query', schema: { type: 'string' } },
+      { name: 'availability', in: 'query', schema: { type: 'string', enum: ['all', 'yes', 'no'] } },
+      { name: 'verified', in: 'query', schema: { type: 'string', enum: ['yes', 'no'] } }
+    );
+  }
+  if (route === '/api/social/engagement') {
+    queryParams.push(
+      { name: 'postType', in: 'query', required: true, schema: { type: 'string', enum: ['job', 'work'] } },
+      { name: 'postIds', in: 'query', required: true, description: 'Comma-separated post UUIDs (maximum 100)', schema: { type: 'string' } }
+    );
+  }
   const operation = {
     tags: [tag],
     summary,
@@ -84,6 +142,8 @@ for (const [method, route, summary, tag, auth] of endpoints) {
       401: { description: 'Authentication required' },
       403: { description: 'Forbidden' },
       404: { description: 'Not found' },
+      429: { description: 'Rate limit exceeded; retry after the rate limit window' },
+      500: { description: 'Unexpected server error' },
     },
   };
   if (auth) {
@@ -99,13 +159,16 @@ for (const [method, route, summary, tag, auth] of endpoints) {
       },
     };
   }
-  if (pathParams.length) {
-    operation.parameters = pathParams.map((name) => ({
+  if (pathParams.length || queryParams.length) {
+    operation.parameters = [
+      ...pathParams.map((name) => ({
       name,
       in: 'path',
       required: true,
       schema: { type: 'string' },
-    }));
+      })),
+      ...queryParams,
+    ];
   }
   paths[route] = paths[route] || {};
   paths[route][method] = operation;
@@ -117,7 +180,7 @@ export const openApiSpec = {
     title: 'KUFIX API',
     version: '1.0.0',
     description:
-      'Express REST API for KUFIX. All demo providers, categories and banks are loaded manually from the seed folder.',
+      'Express REST API for KUFIX. Paginated list endpoints accept page and limit (maximum 100). Authenticated endpoints accept the kufix_session_v3 cookie or a signed bearer token. Requests are rate limited; 429 responses indicate the limit was exceeded.',
   },
   servers: [{ url: process.env.BACKEND_ORIGIN || 'http://localhost:4000' }],
   components: {

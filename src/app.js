@@ -1,12 +1,18 @@
 import 'dotenv/config';
 import path from 'node:path';
+import compression from 'compression';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import express from 'express';
+import helmet from 'helmet';
 import swaggerUi from 'swagger-ui-express';
 import { sql } from 'drizzle-orm';
 import { db } from './db/index.js';
+import { allowedRequestOrigins, requireSameOrigin } from './lib/auth.js';
+import { assertCloudinaryConfigured } from './lib/cloudinary.js';
+import { logError, requestLogger } from './lib/logger.js';
 import { errorHandler } from './middleware/error.js';
+import { apiRateLimiter, writeRateLimiter } from './middleware/rate-limit.js';
 import { openApiSpec } from '../openapi/index.js';
 
 import authRoutes from './routes/auth.js';
@@ -25,12 +31,33 @@ import adminRoutes from './routes/admin.js';
 import webhookRoutes from './routes/webhook.js';
 
 const app = express();
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 0));
+const defaultSecurityHeaders = helmet();
+const docsSecurityHeaders = helmet({
+  contentSecurityPolicy: {
+    directives: {
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+    },
+  },
+});
+if (process.env.NODE_ENV === 'production') assertCloudinaryConfigured();
 
-const allowedOrigins = String(process.env.FRONTEND_ORIGIN || 'http://localhost:5173')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
-if (process.env.BACKEND_ORIGIN) allowedOrigins.push(process.env.BACKEND_ORIGIN);
+const allowedOrigins = allowedRequestOrigins();
+
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  const isSwaggerUi = req.path === '/api/docs' || req.path.startsWith('/api/docs/');
+  return (isSwaggerUi ? docsSecurityHeaders : defaultSecurityHeaders)(req, res, next);
+});
+app.use(compression());
+app.use('/api', requestLogger);
+app.use('/api', apiRateLimiter);
+app.use('/api', (req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    return writeRateLimiter(req, res, next);
+  }
+  return next();
+});
 
 app.use(
   cors({
@@ -38,6 +65,7 @@ app.use(
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['X-Request-Id'],
   })
 );
 app.use(cookieParser());
@@ -45,8 +73,13 @@ app.use(cookieParser());
 // Raw body is required for Paystack signature verification.
 app.use('/api/paystack/webhook', express.raw({ type: 'application/json' }), webhookRoutes);
 
-app.use(express.json({ limit: '5mb' }));
-app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  return requireSameOrigin(req, res, next);
+});
+
+app.use(express.json({ limit: '512kb' }));
+app.use(express.urlencoded({ extended: false, limit: '128kb' }));
 
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads', 'public')));
 
@@ -55,7 +88,7 @@ app.get('/api/health', async (req, res) => {
     await db.execute(sql`select 1`);
     res.json({ ok: true });
   } catch (error) {
-    console.error(error);
+    logError('health_check_failed', error, res.locals.requestId);
     res.status(500).json({ ok: false });
   }
 });

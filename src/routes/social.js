@@ -1,11 +1,11 @@
 import { Router } from 'express';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { jobPosts, postComments, postLikes, workPosts } from '../db/schema.js';
 import { getUser, requireUser } from '../lib/auth.js';
 import { getPostEngagement } from '../lib/social.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, requireValidId, UUID, val } from '../lib/http.js';
 
 const router = Router();
 
@@ -15,11 +15,23 @@ router.get('/social/engagement', asyncHandler(async (req, res) => {
     .split(',')
     .map((id) => val(id))
     .filter((id) => id);
+  const uniqueIds = [...new Set(ids)];
   assert(['work', 'job'].includes(postType), 'Invalid post type');
-  assert(ids.length > 0 && ids.length <= 100, 'Choose at least one post');
+  assert(uniqueIds.length > 0 && uniqueIds.length <= 100, 'Choose between 1 and 100 posts');
+  assert(uniqueIds.every((id) => UUID.test(id)), 'Post IDs must be valid identifiers');
+
+  const table = postType === 'work' ? workPosts : jobPosts;
+  const visibility = postType === 'work'
+    ? eq(workPosts.visible, true)
+    : eq(jobPosts.status, 'Open');
+  const visiblePosts = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(visibility, inArray(table.id, uniqueIds)));
+  assert(visiblePosts.length === uniqueIds.length, 'One or more posts are not publicly available', 404);
 
   const user = await getUser(req);
-  const engagement = await getPostEngagement(postType, ids, user?.id);
+  const engagement = await getPostEngagement(postType, uniqueIds, user?.id);
   res.json({
     counts: Object.fromEntries(engagement.counts),
     comments: Object.fromEntries(engagement.comments),
@@ -28,7 +40,14 @@ router.get('/social/engagement', asyncHandler(async (req, res) => {
 
 async function postExists(postType, postId) {
   const table = postType === 'work' ? workPosts : jobPosts;
-  const [row] = await db.select({ id: table.id }).from(table).where(eq(table.id, postId)).limit(1);
+  const visibility = postType === 'work'
+    ? eq(workPosts.visible, true)
+    : eq(jobPosts.status, 'Open');
+  const [row] = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(eq(table.id, postId), visibility))
+    .limit(1);
   return Boolean(row);
 }
 
@@ -45,9 +64,18 @@ router.post('/social/:postType/:postId/like', requireUser(), asyncHandler(async 
     .limit(1);
 
   if (existing) {
-    await db.delete(postLikes).where(eq(postLikes.id, existing.id));
+    await db.delete(postLikes).where(and(
+      eq(postLikes.postType, postType),
+      eq(postLikes.postId, postId),
+      eq(postLikes.userId, req.user.id)
+    ));
   } else {
-    await db.insert(postLikes).values({ postType, postId, userId: req.user.id });
+    await db
+      .insert(postLikes)
+      .values({ postType, postId, userId: req.user.id })
+      .onConflictDoNothing({
+        target: [postLikes.postType, postLikes.postId, postLikes.userId],
+      });
   }
 
   const engagement = await getPostEngagement(postType, postId, req.user.id);

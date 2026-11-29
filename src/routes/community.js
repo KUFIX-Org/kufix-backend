@@ -8,16 +8,17 @@ import { getCategories } from '../lib/marketplace.js';
 import { savePublicUpload } from '../lib/upload.js';
 import { singleImage } from '../middleware/upload.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, parsePagination, requireValidId, val } from '../lib/http.js';
+import { uploadRateLimiter } from '../middleware/rate-limit.js';
 
 const router = Router();
 
 router.get('/public/community', asyncHandler(async (req, res) => {
-  res.json(await getPublicCommunityData());
+  res.json(await getPublicCommunityData(parsePagination(req.query)));
 }));
 
 router.get('/community', requireUser(), asyncHandler(async (req, res) => {
-  const data = await getCommunityData(req.user.id, req.user.role);
+  const data = await getCommunityData(req.user.id, req.user.role, parsePagination(req.query));
   res.json(data);
 }));
 
@@ -64,30 +65,19 @@ router.post('/jobs/:id/offers', requireUser('provider'), asyncHandler(async (req
 
   const price = Number(req.body?.price);
   const message = val(req.body?.message);
-  assert(price >= 1 && message && message.length <= 2000, 'Add a price and a short message');
+  assert(Number.isFinite(price) && price >= 1 && price <= 100000000 && message && message.length <= 2000, 'Add a valid price and a short message');
 
   const [job] = await db.select().from(jobPosts).where(eq(jobPosts.id, jobId)).limit(1);
   assert(job && job.status === 'Open' && job.category === provider.category, 'This request is not open for your service category');
 
-  const [existing] = await db
-    .select()
-    .from(jobOffers)
-    .where(and(eq(jobOffers.jobId, jobId), eq(jobOffers.providerId, provider.id)))
-    .limit(1);
-
-  let offer;
-  if (existing) {
-    [offer] = await db
-      .update(jobOffers)
-      .set({ price: String(price), message })
-      .where(eq(jobOffers.id, existing.id))
-      .returning();
-  } else {
-    [offer] = await db
-      .insert(jobOffers)
-      .values({ jobId, providerId: provider.id, price: String(price), message })
-      .returning();
-  }
+  const [offer] = await db
+    .insert(jobOffers)
+    .values({ jobId, providerId: provider.id, price: String(price), message })
+    .onConflictDoUpdate({
+      target: [jobOffers.jobId, jobOffers.providerId],
+      set: { price: String(price), message },
+    })
+    .returning();
   res.json({ ok: true, offer });
 }));
 
@@ -96,20 +86,33 @@ router.post('/job-offers/:id/accept', requireUser('customer'), asyncHandler(asyn
   const [offer] = await db.select().from(jobOffers).where(eq(jobOffers.id, id)).limit(1);
   if (!offer) throw httpError(404, 'Offer not found');
 
-  const [job] = await db
-    .select()
-    .from(jobPosts)
-    .where(and(eq(jobPosts.id, offer.jobId), eq(jobPosts.customerId, req.user.id)))
-    .limit(1);
-  assert(job && job.status === 'Open', 'This request is no longer open');
-
   const booking = await db.transaction(async (tx) => {
-    await tx.update(jobOffers).set({ status: 'Accepted' }).where(eq(jobOffers.id, id));
+    const [job] = await tx
+      .update(jobPosts)
+      .set({ status: 'Filled' })
+      .where(and(
+        eq(jobPosts.id, offer.jobId),
+        eq(jobPosts.customerId, req.user.id),
+        eq(jobPosts.status, 'Open')
+      ))
+      .returning();
+    if (!job) throw httpError(409, 'This request is no longer open');
+
+    const [acceptedOffer] = await tx
+      .update(jobOffers)
+      .set({ status: 'Accepted' })
+      .where(and(
+        eq(jobOffers.id, id),
+        eq(jobOffers.jobId, job.id),
+        eq(jobOffers.status, 'Submitted')
+      ))
+      .returning();
+    if (!acceptedOffer) throw httpError(409, 'This offer is no longer available');
+
     await tx
       .update(jobOffers)
       .set({ status: 'Declined' })
       .where(and(eq(jobOffers.jobId, job.id), ne(jobOffers.id, id)));
-    await tx.update(jobPosts).set({ status: 'Filled' }).where(eq(jobPosts.id, job.id));
     const [created] = await tx
       .insert(bookings)
       .values({
@@ -120,7 +123,7 @@ router.post('/job-offers/:id/accept', requireUser('customer'), asyncHandler(asyn
         date: 'To be arranged',
         time: 'To be arranged',
         location: job.location,
-        instructions: `Accepted job-board offer: ₦${offer.price}. ${offer.message}`,
+        instructions: `Accepted job-board offer: ₦${acceptedOffer.price}. ${acceptedOffer.message}`,
         status: 'Pending',
       })
       .returning();
@@ -130,7 +133,7 @@ router.post('/job-offers/:id/accept', requireUser('customer'), asyncHandler(asyn
   res.json({ ok: true, booking });
 }));
 
-router.post('/work-posts', requireUser('provider'), singleImage, asyncHandler(async (req, res) => {
+router.post('/work-posts', uploadRateLimiter, requireUser('provider'), singleImage, asyncHandler(async (req, res) => {
   const provider = await getProviderForUser(req.user.id);
   if (!provider) throw httpError(403, 'Complete your provider profile first');
 

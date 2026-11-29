@@ -1,6 +1,7 @@
 import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { bankAccounts, bookings, providers, users, walletTransactions, wallets } from '../db/schema.js';
+import { paginate } from './http.js';
 import {
   createTransferRecipient,
   generateReference,
@@ -25,13 +26,15 @@ export async function getOrCreateWallet(userId) {
   return wallet;
 }
 
-export async function walletTransactionsFor(userId, limit = 20) {
-  return db
-    .select()
-    .from(walletTransactions)
-    .where(eq(walletTransactions.userId, userId))
-    .orderBy(desc(walletTransactions.createdAt))
-    .limit(limit);
+export async function walletTransactionsFor(userId, pagination) {
+  return paginate(
+    db
+      .select()
+      .from(walletTransactions)
+      .where(eq(walletTransactions.userId, userId))
+      .orderBy(desc(walletTransactions.createdAt), desc(walletTransactions.id)),
+    pagination
+  );
 }
 
 export async function creditDeposit(userId, amount, externalReference, note) {
@@ -68,23 +71,24 @@ export async function creditDeposit(userId, amount, externalReference, note) {
 export async function holdBookingEscrow(bookingId, customerId, amount) {
   return db.transaction(async (tx) => {
     const [current] = await tx
-      .select()
+      .select({ id: bookings.id, paymentStatus: bookings.paymentStatus })
       .from(bookings)
       .where(and(eq(bookings.id, bookingId), eq(bookings.customerId, customerId)))
+      .for('update')
       .limit(1);
     if (!current || current.paymentStatus !== 'Unpaid') {
       return { ok: false, reason: 'This booking has already been paid.' };
     }
 
-    const [wallet] = await tx.select().from(wallets).where(eq(wallets.userId, customerId)).limit(1);
-    if (!wallet || Number(wallet.balance) < amount) {
+    const [debited] = await tx
+      .update(wallets)
+      .set({ balance: sql`${wallets.balance} - ${amount}`, updatedAt: new Date() })
+      .where(and(eq(wallets.userId, customerId), gte(wallets.balance, String(amount))))
+      .returning({ id: wallets.id });
+    if (!debited) {
       return { ok: false, reason: 'Insufficient wallet balance. Deposit first.' };
     }
 
-    await tx
-      .update(wallets)
-      .set({ balance: String(Number(wallet.balance) - amount), updatedAt: new Date() })
-      .where(eq(wallets.id, wallet.id));
     await tx
       .update(bookings)
       .set({ paymentStatus: 'Held', escrowHeldAt: new Date() })
@@ -103,18 +107,24 @@ export async function holdBookingEscrow(bookingId, customerId, amount) {
 
 export async function releaseEscrow(bookingId) {
   return db.transaction(async (tx) => {
-    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
+    const [booking] = await tx
+      .select()
+      .from(bookings)
+      .where(eq(bookings.id, bookingId))
+      .for('update')
+      .limit(1);
     if (!booking || booking.paymentStatus !== 'Held' || !booking.price) return null;
     const amount = Number(booking.price);
     const [provider] = await tx.select().from(providers).where(eq(providers.id, booking.providerId)).limit(1);
     if (!provider?.userId) return null;
-    const [wallet] = await tx.select().from(wallets).where(eq(wallets.userId, provider.userId)).limit(1);
-    const newBalance = String((wallet ? Number(wallet.balance) : 0) + amount);
     await tx
       .insert(wallets)
-      .values({ userId: provider.userId, balance: newBalance })
+      .values({ userId: provider.userId, balance: '0' })
       .onConflictDoNothing({ target: wallets.userId });
-    await tx.update(wallets).set({ balance: newBalance, updatedAt: new Date() }).where(eq(wallets.userId, provider.userId));
+    await tx
+      .update(wallets)
+      .set({ balance: sql`${wallets.balance} + ${amount}`, updatedAt: new Date() })
+      .where(eq(wallets.userId, provider.userId));
     await tx.insert(walletTransactions).values({
       userId: provider.userId,
       type: 'escrow_release',
@@ -133,16 +143,22 @@ export async function releaseEscrow(bookingId) {
 
 export async function refundEscrow(bookingId) {
   return db.transaction(async (tx) => {
-    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
+    const [booking] = await tx
+      .select()
+      .from(bookings)
+      .where(eq(bookings.id, bookingId))
+      .for('update')
+      .limit(1);
     if (!booking || booking.paymentStatus !== 'Held' || !booking.price) return null;
     const amount = Number(booking.price);
-    const [wallet] = await tx.select().from(wallets).where(eq(wallets.userId, booking.customerId)).limit(1);
-    const newBalance = String((wallet ? Number(wallet.balance) : 0) + amount);
     await tx
       .insert(wallets)
-      .values({ userId: booking.customerId, balance: newBalance })
+      .values({ userId: booking.customerId, balance: '0' })
       .onConflictDoNothing({ target: wallets.userId });
-    await tx.update(wallets).set({ balance: newBalance, updatedAt: new Date() }).where(eq(wallets.userId, booking.customerId));
+    await tx
+      .update(wallets)
+      .set({ balance: sql`${wallets.balance} + ${amount}`, updatedAt: new Date() })
+      .where(eq(wallets.userId, booking.customerId));
     await tx.insert(walletTransactions).values({
       userId: booking.customerId,
       type: 'refund',
@@ -156,17 +172,22 @@ export async function refundEscrow(bookingId) {
   });
 }
 
-export async function pendingWithdrawalsFor() {
-  const rows = await db
-    .select()
-    .from(walletTransactions)
-    .where(and(eq(walletTransactions.type, 'withdrawal'), inArray(walletTransactions.status, ['pending', 'sending'])))
-    .orderBy(desc(walletTransactions.createdAt));
-  const allUsers = await db.select({ id: users.id, name: users.name, email: users.email }).from(users);
-  return rows.map((transaction) => ({
-    transaction,
-    user: allUsers.find((u) => u.id === transaction.userId),
-  }));
+export async function pendingWithdrawalsFor(pagination) {
+  return paginate(
+    db
+      .select({
+        transaction: walletTransactions,
+        user: { id: users.id, name: users.name, email: users.email },
+      })
+      .from(walletTransactions)
+      .innerJoin(users, eq(users.id, walletTransactions.userId))
+      .where(and(
+        eq(walletTransactions.type, 'withdrawal'),
+        inArray(walletTransactions.status, ['pending', 'sending'])
+      ))
+      .orderBy(desc(walletTransactions.createdAt), desc(walletTransactions.id)),
+    pagination
+  );
 }
 
 async function settleSendingWithdrawal(transactionId, reference, status) {
@@ -429,13 +450,20 @@ export async function rejectWithdrawal(transactionId) {
   return didReject;
 }
 
-export async function activeEscrowsFor(role, userId, providerId) {
-  const rows = await db
-    .select()
-    .from(bookings)
-    .where(eq(bookings.paymentStatus, 'Held'))
-    .orderBy(desc(bookings.createdAt));
-  if (role === 'provider') return providerId ? rows.filter((b) => b.providerId === providerId) : [];
-  if (role === 'customer') return rows.filter((b) => b.customerId === userId);
-  return rows;
+export async function activeEscrowsFor(role, userId, providerId, pagination) {
+  const conditions = [eq(bookings.paymentStatus, 'Held')];
+  if (role === 'provider') {
+    if (!providerId) return { items: [], pagination: { page: pagination.page, limit: pagination.limit, hasNextPage: false } };
+    conditions.push(eq(bookings.providerId, providerId));
+  } else if (role === 'customer') {
+    conditions.push(eq(bookings.customerId, userId));
+  }
+  return paginate(
+    db
+      .select()
+      .from(bookings)
+      .where(and(...conditions))
+      .orderBy(desc(bookings.createdAt), desc(bookings.id)),
+    pagination
+  );
 }

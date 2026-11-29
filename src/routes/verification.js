@@ -14,7 +14,8 @@ import {
 } from '../lib/verification.js';
 import { singleDocument } from '../middleware/upload.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, parsePagination, requireValidId, val } from '../lib/http.js';
+import { uploadRateLimiter } from '../middleware/rate-limit.js';
 
 const router = Router();
 
@@ -22,7 +23,7 @@ router.get('/verification/document-types', (req, res) => {
   res.json({ documentTypes: DOCUMENT_TYPES });
 });
 
-router.post('/verification/documents', requireUser('provider'), singleDocument, asyncHandler(async (req, res) => {
+router.post('/verification/documents', uploadRateLimiter, requireUser('provider'), singleDocument, asyncHandler(async (req, res) => {
   const [provider] = await db
     .select()
     .from(providers)
@@ -53,19 +54,25 @@ router.post('/verification/documents', requireUser('provider'), singleDocument, 
 }));
 
 router.get('/verification/documents', requireUser('provider'), asyncHandler(async (req, res) => {
+  const pagination = parsePagination(req.query);
   const [provider] = await db
     .select()
     .from(providers)
     .where(eq(providers.userId, req.user.id))
     .limit(1);
-  if (!provider) return res.json({ documents: [] });
-  const documents = await loadProviderDocuments(provider.id);
-  res.json({ documents });
+  if (!provider) {
+    return res.json({
+      documents: [],
+      pagination: { page: pagination.page, limit: pagination.limit, hasNextPage: false },
+    });
+  }
+  const result = await loadProviderDocuments(provider.id, pagination);
+  res.json({ documents: result.items, pagination: result.pagination });
 }));
 
 router.get('/verification/documents/pending', requireUser('admin'), asyncHandler(async (req, res) => {
-  const documents = await loadPendingDocuments();
-  res.json({ documents });
+  const result = await loadPendingDocuments(parsePagination(req.query, { defaultLimit: 50 }));
+  res.json({ documents: result.items, pagination: result.pagination });
 }));
 
 router.get('/documents/:id', requireUser(), asyncHandler(async (req, res) => {

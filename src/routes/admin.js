@@ -13,13 +13,14 @@ import {
 import { latestLevelFor } from '../lib/verification.js';
 import { SUPPORT_STATUSES } from '../config/lookups.js';
 import { asyncHandler, httpError } from '../middleware/error.js';
-import { assert, requireValidId, val } from '../lib/http.js';
+import { assert, parsePagination, requireValidId, val } from '../lib/http.js';
 
 const router = Router();
 router.use(requireUser('admin'));
 
 router.get('/withdrawals', asyncHandler(async (req, res) => {
-  res.json({ withdrawals: await pendingWithdrawalsFor() });
+  const result = await pendingWithdrawalsFor(parsePagination(req.query, { defaultLimit: 50 }));
+  res.json({ withdrawals: result.items, pagination: result.pagination });
 }));
 
 router.patch('/support/:id', asyncHandler(async (req, res) => {

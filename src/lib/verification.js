@@ -3,9 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { verificationDocuments } from '../db/schema.js';
+import { providers, verificationDocuments } from '../db/schema.js';
 import { DOCUMENT_TYPES } from '../config/lookups.js';
 import { downloadAuthenticatedAsset, uploadToCloudinary } from './cloudinary.js';
+import { paginate } from './http.js';
 
 const CLOUDINARY_FILE_PREFIX = 'cloudinary:';
 const PRIVATE_ROOT = process.env.PRIVATE_UPLOAD_ROOT || path.join(process.cwd(), 'uploads', 'private', 'verification');
@@ -135,21 +136,48 @@ export async function latestLevelFor(providerId) {
   return levels.sort((a, b) => order.indexOf(b) - order.indexOf(a))[0];
 }
 
-export async function loadProviderDocuments(providerId) {
-  return db
-    .select()
-    .from(verificationDocuments)
-    .where(eq(verificationDocuments.providerId, providerId))
-    .orderBy(desc(verificationDocuments.createdAt));
+export async function loadProviderDocuments(providerId, pagination) {
+  return paginate(
+    db
+      .select({
+        id: verificationDocuments.id,
+        providerId: verificationDocuments.providerId,
+        documentType: verificationDocuments.documentType,
+        fileName: verificationDocuments.fileName,
+        mimeType: verificationDocuments.mimeType,
+        fileSize: verificationDocuments.fileSize,
+        status: verificationDocuments.status,
+        adminNote: verificationDocuments.adminNote,
+        reviewedAt: verificationDocuments.reviewedAt,
+        createdAt: verificationDocuments.createdAt,
+      })
+      .from(verificationDocuments)
+      .where(eq(verificationDocuments.providerId, providerId))
+      .orderBy(desc(verificationDocuments.createdAt), desc(verificationDocuments.id)),
+    pagination
+  );
 }
 
-export async function loadPendingDocuments() {
-  const rows = await db
-    .select()
-    .from(verificationDocuments)
-    .where(eq(verificationDocuments.status, 'pending'))
-    .orderBy(desc(verificationDocuments.createdAt))
-    .limit(50);
-  const providerRows = await db.select().from(providers);
-  return rows.map((doc) => ({ ...doc, provider: providerRows.find((p) => p.id === doc.providerId) }));
+export async function loadPendingDocuments(pagination) {
+  const result = await paginate(
+    db
+      .select({
+        document: verificationDocuments,
+        provider: {
+          id: providers.id,
+          name: providers.name,
+          category: providers.category,
+          location: providers.location,
+        },
+      })
+      .from(verificationDocuments)
+      .innerJoin(providers, eq(providers.id, verificationDocuments.providerId))
+      .where(eq(verificationDocuments.status, 'pending'))
+      .orderBy(desc(verificationDocuments.createdAt), desc(verificationDocuments.id)),
+    pagination
+  );
+  return {
+    ...result,
+    items: result.items.map(({ document, provider }) => ({ ...document, provider })),
+  };
 }

@@ -1,4 +1,4 @@
-import { and, count, eq, inArray } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { postComments, postLikes, users } from '../db/schema.js';
 
@@ -7,24 +7,61 @@ export async function getPostEngagement(kind, postId, userId) {
   const emptyCounts = new Map();
   const emptyComments = new Map();
   if (!ids.length) return { counts: emptyCounts, comments: emptyComments };
+  if (ids.length > 100) throw new RangeError('Post engagement batch exceeds 100 posts');
 
-  const likes = await db
-    .select({ postId: postLikes.postId, count: count() })
-    .from(postLikes)
-    .where(and(eq(postLikes.postType, kind), inArray(postLikes.postId, ids)))
-    .groupBy(postLikes.postId);
-
-  const userLikes = userId
-    ? await db
-        .select()
-        .from(postLikes)
-        .where(and(eq(postLikes.postType, kind), inArray(postLikes.postId, ids), eq(postLikes.userId, userId)))
-    : [];
-
-  const comments = await db
-    .select()
+  const conditions = [
+    eq(postComments.postType, kind),
+    inArray(postComments.postId, ids),
+  ];
+  const rankedComments = db
+    .select({
+      id: postComments.id,
+      postId: postComments.postId,
+      userId: postComments.userId,
+      body: postComments.body,
+      createdAt: postComments.createdAt,
+      rowNumber: sql`row_number() over (
+        partition by ${postComments.postId}
+        order by ${postComments.createdAt} desc, ${postComments.id} desc
+      )`.as('row_number'),
+    })
     .from(postComments)
-    .where(and(eq(postComments.postType, kind), inArray(postComments.postId, ids)));
+    .where(and(...conditions))
+    .as('ranked_comments');
+
+  const [likes, commentCounts, userLikes, comments] = await Promise.all([
+    db
+      .select({ postId: postLikes.postId, count: count() })
+      .from(postLikes)
+      .where(and(eq(postLikes.postType, kind), inArray(postLikes.postId, ids)))
+      .groupBy(postLikes.postId),
+    db
+      .select({ postId: postComments.postId, count: count() })
+      .from(postComments)
+      .where(and(...conditions))
+      .groupBy(postComments.postId),
+    userId
+      ? db
+          .select({ postId: postLikes.postId })
+          .from(postLikes)
+          .where(and(
+            eq(postLikes.postType, kind),
+            inArray(postLikes.postId, ids),
+            eq(postLikes.userId, userId)
+          ))
+      : [],
+    db
+      .select({
+        id: rankedComments.id,
+        postId: rankedComments.postId,
+        userId: rankedComments.userId,
+        body: rankedComments.body,
+        createdAt: rankedComments.createdAt,
+      })
+      .from(rankedComments)
+      .where(lte(rankedComments.rowNumber, 20))
+      .orderBy(asc(rankedComments.createdAt), asc(rankedComments.id)),
+  ]);
 
   const commentUserIds = [...new Set(comments.map((c) => c.userId))];
   const commentUsers = commentUserIds.length
@@ -38,7 +75,12 @@ export async function getPostEngagement(kind, postId, userId) {
     const entry = counts.get(like.postId);
     if (entry) entry.likes = Number(like.count);
   }
+  for (const commentCount of commentCounts) {
+    const entry = counts.get(commentCount.postId);
+    if (entry) entry.comments = Number(commentCount.count);
+  }
 
+  const names = new Map(commentUsers.map((user) => [user.id, user.name]));
   const byPost = new Map();
   for (const comment of comments) {
     const list = byPost.get(comment.postId) || [];
@@ -50,16 +92,14 @@ export async function getPostEngagement(kind, postId, userId) {
   for (const [id, list] of byPost) {
     summaries.set(
       id,
-      list.slice(-20).map((c) => ({
+      list.map((c) => ({
         id: c.id,
         body: c.body,
-        name: commentUsers.find((u) => u.id === c.userId)?.name || 'Reader',
+        name: names.get(c.userId) || 'Reader',
         createdAt: c.createdAt,
         mine: c.userId === userId,
       }))
     );
-    const entry = counts.get(id);
-    if (entry) entry.comments = list.length;
   }
 
   return { counts, comments: summaries };

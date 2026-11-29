@@ -20,15 +20,11 @@ export function assertCloudinaryConfigured() {
 export function uploadToCloudinary(buffer, options) {
   assertCloudinaryConfigured();
   return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream((error, result) => {
-      if (error) {
-        reject(error);
-      } else if (!result) {
-        reject(new Error('Cloudinary upload returned no result'));
-      } else {
-        resolve(result);
-      }
-    }, options);
+    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
+      if (error) return reject(error);
+      if (!result) return reject(new Error('Cloudinary upload returned no result'));
+      resolve(result);
+    });
     stream.end(buffer);
   });
 }

@@ -6,62 +6,133 @@ import {
   quoteRequests,
   quotes,
   reviews,
-  serviceCategories,
   supportRequests,
   users,
 } from '../db/schema.js';
 import { getAllCategories } from './marketplace.js';
+import { paginate } from './http.js';
 
-export async function loadDashboardData(user) {
-  const categories = await getAllCategories();
-  const providerRows = await db.select().from(providers).orderBy(desc(providers.createdAt));
-  const provider = providerRows.find((p) => p.userId === user.id);
+const providerFields = {
+  id: providers.id,
+  name: providers.name,
+  category: providers.category,
+  location: providers.location,
+  area: providers.area,
+  bio: providers.bio,
+  experience: providers.experience,
+  avatar: providers.avatar,
+  verification: providers.verification,
+  available: providers.available,
+  servicesOffered: providers.servicesOffered,
+};
+
+export async function loadDashboardData(user, pagination) {
+  const [categories, provider, providerPage] = await Promise.all([
+    getAllCategories(),
+    user.role === 'provider'
+      ? db.select(providerFields).from(providers).where(eq(providers.userId, user.id)).limit(1).then((rows) => rows[0])
+      : null,
+    paginate(
+      db
+        .select(providerFields)
+        .from(providers)
+        .orderBy(desc(providers.createdAt), desc(providers.id)),
+      pagination
+    ),
+  ]);
+  const providersPage = providerPage.items;
 
   if (user.role === 'admin') {
-    const [allUsers, allBookings, requests, allQuotes, allReviews, support] = await Promise.all([
-      db.select().from(users).orderBy(desc(users.createdAt)),
-      db.select().from(bookings).orderBy(desc(bookings.createdAt)),
-      db.select().from(quoteRequests).orderBy(desc(quoteRequests.createdAt)),
-      db.select().from(quotes).orderBy(desc(quotes.createdAt)),
-      db.select().from(reviews).orderBy(desc(reviews.createdAt)),
-      db.select().from(supportRequests).orderBy(desc(supportRequests.createdAt)),
+    const [userPage, bookingPage, requestPage, quotePage, reviewPage, supportPage] = await Promise.all([
+      paginate(
+        db
+          .select({
+            id: users.id,
+            name: users.name,
+            email: users.email,
+            phone: users.phone,
+            role: users.role,
+            location: users.location,
+            isSuspended: users.isSuspended,
+            createdAt: users.createdAt,
+          })
+          .from(users)
+          .orderBy(desc(users.createdAt), desc(users.id)),
+        pagination
+      ),
+      paginate(db.select().from(bookings).orderBy(desc(bookings.createdAt), desc(bookings.id)), pagination),
+      paginate(db.select().from(quoteRequests).orderBy(desc(quoteRequests.createdAt), desc(quoteRequests.id)), pagination),
+      paginate(db.select().from(quotes).orderBy(desc(quotes.createdAt), desc(quotes.id)), pagination),
+      paginate(db.select().from(reviews).orderBy(desc(reviews.createdAt), desc(reviews.id)), pagination),
+      paginate(db.select().from(supportRequests).orderBy(desc(supportRequests.createdAt), desc(supportRequests.id)), pagination),
     ]);
     return {
       provider,
       categories,
-      providers: providerRows,
-      bookings: allBookings,
-      requests,
-      quotes: allQuotes,
-      reviews: allReviews,
-      support,
-      users: allUsers,
-      customerNames: allUsers.map((u) => ({ id: u.id, name: u.name })),
+      providers: providersPage,
+      bookings: bookingPage.items,
+      requests: requestPage.items,
+      quotes: quotePage.items,
+      reviews: reviewPage.items,
+      support: supportPage.items,
+      users: userPage.items,
+      customerNames: userPage.items.map(({ id, name }) => ({ id, name })),
+      pagination: {
+        providers: providerPage.pagination,
+        users: userPage.pagination,
+        bookings: bookingPage.pagination,
+        requests: requestPage.pagination,
+        quotes: quotePage.pagination,
+        reviews: reviewPage.pagination,
+        support: supportPage.pagination,
+      },
     };
   }
 
-  const support = await db
-    .select()
-    .from(supportRequests)
-    .where(eq(supportRequests.userId, user.id))
-    .orderBy(desc(supportRequests.createdAt));
+  const supportPage = await paginate(
+    db
+      .select()
+      .from(supportRequests)
+      .where(eq(supportRequests.userId, user.id))
+      .orderBy(desc(supportRequests.createdAt), desc(supportRequests.id)),
+    pagination
+  );
+  const support = supportPage.items;
 
   if (user.role === 'provider' && provider) {
-    const [ownBookings, ownQuotes, ownReviews] = await Promise.all([
-      db.select().from(bookings).where(eq(bookings.providerId, provider.id)).orderBy(desc(bookings.createdAt)),
-      db.select().from(quotes).where(eq(quotes.providerId, provider.id)).orderBy(desc(quotes.createdAt)),
-      db.select().from(reviews).where(eq(reviews.providerId, provider.id)).orderBy(desc(reviews.createdAt)),
+    const [bookingPage, quotePage, reviewPage] = await Promise.all([
+      paginate(
+        db.select().from(bookings).where(eq(bookings.providerId, provider.id))
+          .orderBy(desc(bookings.createdAt), desc(bookings.id)),
+        pagination
+      ),
+      paginate(
+        db.select().from(quotes).where(eq(quotes.providerId, provider.id))
+          .orderBy(desc(quotes.createdAt), desc(quotes.id)),
+        pagination
+      ),
+      paginate(
+        db.select().from(reviews).where(eq(reviews.providerId, provider.id))
+          .orderBy(desc(reviews.createdAt), desc(reviews.id)),
+        pagination
+      ),
     ]);
-    const requestIds = ownQuotes.map((q) => q.requestId);
+    const ownBookings = bookingPage.items;
+    const ownQuotes = quotePage.items;
+    const ownReviews = reviewPage.items;
+    const requestIds = ownQuotes.map((quote) => quote.requestId);
     const openForCategory = and(eq(quoteRequests.category, provider.category), eq(quoteRequests.status, 'Open'));
     const conditions = requestIds.length
       ? or(openForCategory, inArray(quoteRequests.id, requestIds))
       : openForCategory;
-    const requests = await db
-      .select()
-      .from(quoteRequests)
-      .where(conditions)
-      .orderBy(desc(quoteRequests.createdAt));
+    const requestPage = await paginate(
+      db
+        .select()
+        .from(quoteRequests)
+        .where(conditions)
+        .orderBy(desc(quoteRequests.createdAt), desc(quoteRequests.id)),
+      pagination
+    );
     const customerIds = [...new Set(ownBookings.map((b) => b.customerId))];
     const customerNames = customerIds.length
       ? await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, customerIds))
@@ -69,42 +140,90 @@ export async function loadDashboardData(user) {
     return {
       provider,
       categories,
-      providers: providerRows,
+      providers: providersPage,
       bookings: ownBookings,
-      requests,
+      requests: requestPage.items,
       quotes: ownQuotes,
       reviews: ownReviews,
       support,
       users: [],
       customerNames,
+      pagination: {
+        providers: providerPage.pagination,
+        bookings: bookingPage.pagination,
+        requests: requestPage.pagination,
+        quotes: quotePage.pagination,
+        reviews: reviewPage.pagination,
+        support: supportPage.pagination,
+      },
     };
   }
 
   if (user.role === 'provider') {
-    return { provider, categories, providers: providerRows, bookings: [], requests: [], quotes: [], reviews: [], support, users: [], customerNames: [] };
+    return {
+      provider,
+      categories,
+      providers: providersPage,
+      bookings: [],
+      requests: [],
+      quotes: [],
+      reviews: [],
+      support,
+      users: [],
+      customerNames: [],
+      pagination: {
+        providers: providerPage.pagination,
+        support: supportPage.pagination,
+      },
+    };
   }
 
-  const [ownBookings, requests, ownReviews] = await Promise.all([
-    db.select().from(bookings).where(eq(bookings.customerId, user.id)).orderBy(desc(bookings.createdAt)),
-    db.select().from(quoteRequests).where(eq(quoteRequests.customerId, user.id)).orderBy(desc(quoteRequests.createdAt)),
-    db.select().from(reviews).where(eq(reviews.customerId, user.id)).orderBy(desc(reviews.createdAt)),
+  const [bookingPage, requestPage, reviewPage] = await Promise.all([
+    paginate(
+      db.select().from(bookings).where(eq(bookings.customerId, user.id))
+        .orderBy(desc(bookings.createdAt), desc(bookings.id)),
+      pagination
+    ),
+    paginate(
+      db.select().from(quoteRequests).where(eq(quoteRequests.customerId, user.id))
+        .orderBy(desc(quoteRequests.createdAt), desc(quoteRequests.id)),
+      pagination
+    ),
+    paginate(
+      db.select().from(reviews).where(eq(reviews.customerId, user.id))
+        .orderBy(desc(reviews.createdAt), desc(reviews.id)),
+      pagination
+    ),
   ]);
-  const requestIds = requests.map((r) => r.id);
-  const ownQuotes = requestIds.length
-    ? await db.select().from(quotes).where(inArray(quotes.requestId, requestIds)).orderBy(desc(quotes.createdAt))
-    : [];
+  const quotePage = await paginate(
+    db
+      .select()
+      .from(quotes)
+      .where(inArray(
+        quotes.requestId,
+        db.select({ id: quoteRequests.id }).from(quoteRequests).where(eq(quoteRequests.customerId, user.id))
+      ))
+      .orderBy(desc(quotes.createdAt), desc(quotes.id)),
+    pagination
+  );
   return {
     provider,
     categories,
-    providers: providerRows,
-    bookings: ownBookings,
-    requests,
-    quotes: ownQuotes,
-    reviews: ownReviews,
+    providers: providersPage,
+    bookings: bookingPage.items,
+    requests: requestPage.items,
+    quotes: quotePage.items,
+    reviews: reviewPage.items,
     support,
     users: [],
-    customerNames: [],
+    customerNames: [{ id: user.id, name: user.name }],
+    pagination: {
+      providers: providerPage.pagination,
+      bookings: bookingPage.pagination,
+      requests: requestPage.pagination,
+      quotes: quotePage.pagination,
+      reviews: reviewPage.pagination,
+      support: supportPage.pagination,
+    },
   };
 }
-
-export { serviceCategories };

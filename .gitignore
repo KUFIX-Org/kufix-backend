@@ -11,3 +11,7 @@ uploads/private/**
 !uploads/private/.gitkeep
 drizzle/*
 !drizzle/.gitkeep
+!drizzle/*.sql
+!drizzle/meta/
+drizzle/meta/*
+!drizzle/meta/*.json

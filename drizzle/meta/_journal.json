@@ -15,6 +15,13 @@
       "when": 1795909178673,
       "tag": "0001_performance_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795969697330,
+      "tag": "0002_nice_forge",
+      "breakpoints": true
     }
   ]
 }

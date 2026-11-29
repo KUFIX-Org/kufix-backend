@@ -36,6 +36,7 @@ function matchesColumnType(expectedType, column) {
   const types = {
     boolean: 'boolean',
     integer: 'integer',
+    jsonb: 'jsonb',
     text: 'text',
     timestamp: 'timestamp without time zone',
     uuid: 'uuid',
